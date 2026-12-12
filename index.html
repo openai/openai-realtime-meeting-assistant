@@ -768,7 +768,11 @@
             setStatus('Connected')
           }
           ws.onmessage = event => handleSignal(JSON.parse(event.data))
-          ws.onclose = () => leaveRoom()
+          ws.onclose = event => {
+            if (event.target === ws) {
+              leaveRoom()
+            }
+          }
           ws.onerror = () => setLog('WebSocket error')
         } catch (error) {
           setLog(error.message || String(error))
