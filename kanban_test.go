@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -105,7 +107,7 @@ func TestRealtimeCallRedactsResponse(t *testing.T) {
 	defer server.Close()
 	app := newKanbanBoardApp()
 	app.callsURL = server.URL
-	_, err := app.createRealtimeCall("fake", defaultRealtimeModel, "offer")
+	_, err := app.createRealtimeCall(t.Context(), "fake", defaultRealtimeModel, "offer")
 	if err == nil || strings.Contains(err.Error(), "confidential") || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("expected status without response body, got %v", err)
 	}
@@ -117,22 +119,10 @@ func TestRealtimeSession(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "local-test")
 	t.Setenv("OPENAI_REALTIME_MODEL", defaultRealtimeModel)
 	t.Setenv("PION_NAT1TO1_IP", "")
-	remote, err := newPeerConnection()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = remote.Close() }()
 	audio := make(chan bool, 1)
-	remote.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		packet, _, err := track.ReadRTP()
-		audio <- err == nil && track.Codec().MimeType == webrtc.MimeTypeOpus && len(packet.Payload) > 0
-	})
 	events := make(chan string, 8)
 	channels := make(chan *webrtc.DataChannel, 1)
-	remote.OnDataChannel(func(dc *webrtc.DataChannel) {
-		dc.OnMessage(func(msg webrtc.DataChannelMessage) { events <- string(msg.Data) })
-		channels <- dc
-	})
+	var attempts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer local-test" {
 			t.Error("unexpected Realtime call")
@@ -143,6 +133,36 @@ func TestRealtimeSession(t *testing.T) {
 		if err := json.Unmarshal([]byte(r.FormValue("session")), &session); err != nil || session.Model != defaultRealtimeModel {
 			t.Errorf("invalid session: %v", err)
 		}
+		attempt := attempts.Add(1)
+		switch {
+		case attempt == 2:
+			// Simulate a temporary upstream failure during renewal.
+			http.Error(w, "try later", http.StatusServiceUnavailable)
+			return
+		case attempt == 3:
+			if !strings.Contains(r.FormValue("session"), "Deploy staging") {
+				t.Error("replacement offer lost the board")
+			}
+		case attempt > 3:
+			t.Error("unexpected extra peer")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		remote, err := newPeerConnection()
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		t.Cleanup(func() { _ = remote.Close() })
+		remote.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+			packet, _, err := track.ReadRTP()
+			audio <- err == nil && track.Codec().MimeType == webrtc.MimeTypeOpus && len(packet.Payload) > 0
+		})
+		remote.OnDataChannel(func(dc *webrtc.DataChannel) {
+			dc.OnMessage(func(msg webrtc.DataChannelMessage) { events <- string(msg.Data) })
+			channels <- dc
+		})
 		answer, err := answerRealtimeOffer(remote, r.FormValue("sdp"))
 		if err != nil {
 			t.Errorf("answer offer: %v", err)
@@ -154,8 +174,10 @@ func TestRealtimeSession(t *testing.T) {
 	defer server.Close()
 	app := newKanbanBoardApp()
 	app.callsURL = server.URL
-	defer func() { _ = app.Close() }()
-	if err := app.JoinConferenceRoom(); err != nil {
+	mixer := newAudioMixer()
+	defer mixer.close()
+	defer app.Close()
+	if err := app.JoinConferenceRoom(mixer); err != nil {
 		t.Fatal(err)
 	}
 	read := func(want string) string {
@@ -173,17 +195,19 @@ func TestRealtimeSession(t *testing.T) {
 		}
 	}
 	read("session.update")
-	if err := app.WriteMixedPCM(make([]int16, roomAudioMixFrameSize*3)); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case valid := <-audio:
-		if !valid {
-			t.Fatal("expected Opus audio")
+	checkAudio := func() {
+		t.Helper()
+		mixer.submit("test", make([]int16, roomAudioMixFrameSize*3))
+		select {
+		case valid := <-audio:
+			if !valid {
+				t.Fatal("expected Opus audio")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("did not receive audio")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("did not receive audio")
 	}
+	checkAudio()
 	channel := <-channels
 	if channel.Label() != realtimeEventChannelLabel {
 		t.Fatal("unexpected channel")
@@ -231,6 +255,119 @@ func TestRealtimeSession(t *testing.T) {
 	instructions := read("session.update")
 	if strings.Contains(instructions, card.Notes) || !strings.Contains(instructions, card.Title) {
 		t.Fatal("expected refreshed instructions to retain the card without its old notes")
+	}
+
+	// Keep one participant connected across expiry. The expired peer must
+	// not process queued calls or receive the replacement's audio.
+	leave := app.participantJoined()
+	defer leave()
+	before := app.snapshotState()
+	if err := channel.SendText(`{"type":"error","error":{"code":"session_expired"}}`); err != nil {
+		t.Fatal(err)
+	}
+	_ = channel.SendText(`{"type":"response.function_call_arguments.done","call_id":"late","name":"delete_ticket","arguments":"{\"card_id\":\"card-001\"}"}`)
+	if !strings.Contains(read("session.update"), "Deploy staging") || !reflect.DeepEqual(before, app.snapshotState()) {
+		t.Fatal("renewal lost or changed the board")
+	}
+	replacement := <-channels
+	if replacement == channel || attempts.Load() != 3 {
+		t.Fatal("expected a single successful replacement after one retry")
+	}
+	checkAudio()
+	// Tool IDs are scoped to the session. A new peer can reuse call1.
+	move := `{"type":"response.function_call_arguments.done","call_id":"call1","name":"move_ticket","arguments":"{\"card_id\":\"kanban-card-001\",\"status\":\"Done\"}"}`
+	if err := replacement.SendText(move); err != nil {
+		t.Fatal(err)
+	}
+	read("conversation.item.create")
+	read("session.update")
+	got := app.snapshotState().Cards
+	if len(got) != len(before.Cards) || got[len(got)-1].Status != kanbanStatusDone {
+		t.Fatal("new session could not move the existing card")
+	}
+	app.Close()
+	if len(mixer.snapshotSinks()) != 0 {
+		t.Fatal("closed peer is still receiving audio")
+	}
+}
+
+func TestRealtimeShutdownCancelsSetup(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "local-test")
+	t.Setenv("PION_NAT1TO1_IP", "")
+	requests := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		requests <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+			t.Error("request was not canceled at shutdown")
+		}
+	}))
+	defer server.Close()
+	mixer := newAudioMixer()
+	defer mixer.close()
+	app := newKanbanBoardApp()
+	defer app.Close()
+	app.callsURL = server.URL
+	if err := app.JoinConferenceRoom(mixer); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing initial request")
+	}
+	app.Close()
+	if len(requests) != 0 || len(mixer.snapshotSinks()) != 0 {
+		t.Fatal("shutdown restarted the peer or left audio attached")
+	}
+}
+
+func TestRealtimeRetriesOnlyInOccupiedRoom(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "local-test")
+	t.Setenv("PION_NAT1TO1_IP", "")
+	first := make(chan struct{})
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			close(first)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	mixer := newAudioMixer()
+	defer mixer.close()
+	app := newKanbanBoardApp()
+	defer app.Close()
+	app.callsURL = server.URL
+	if err := app.JoinConferenceRoom(mixer); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing initial request")
+	}
+	select {
+	case <-app.done:
+		t.Fatal("unexpected retry or permanent failure in empty room")
+	case <-time.After(1500 * time.Millisecond):
+	}
+	if requests.Load() != 1 || app.assistantStatus() != "Reconnecting Kanban assistant…" {
+		t.Fatal("expected to wait for a participant after the first failure")
+	}
+	leave := app.participantJoined()
+	defer leave()
+	select {
+	case <-app.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected the next join to retry, then stop on unauthorized")
+	}
+	if requests.Load() != 2 || app.assistantStatus() != "OpenAI Realtime unavailable" {
+		t.Fatal("expected exactly one retry and a permanent failure")
 	}
 }
 
