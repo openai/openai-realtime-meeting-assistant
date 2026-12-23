@@ -12,7 +12,7 @@ import (
 const (
 	roomAudioSampleRate = 48000
 	roomAudioChannels   = 2
-	roomAudioMaxFrameMs = 60
+	roomAudioMaxFrameMs = 120 // Maximum duration of a packet containing multiple Opus frames.
 
 	roomAudioMixInterval  = 20 * time.Millisecond
 	roomAudioMixFrameSize = roomAudioSampleRate / 50 * roomAudioChannels
@@ -77,16 +77,11 @@ func (mixer *audioMixer) removeTrack(trackKey string) {
 		return
 	}
 
-	select {
-	case <-mixer.stop:
-		return
-	default:
-	}
-
+	// A dropped removal leaves buffered samples behind for the lifetime
+	// of the room. Wait for a slot or a shutdown, preserving frame order.
 	select {
 	case mixer.input <- audioInput{trackKey: trackKey, remove: true}:
-	default:
-		log.Warnf("Dropping decoded audio remove for track=%s", trackKey)
+	case <-mixer.stop:
 	}
 }
 
