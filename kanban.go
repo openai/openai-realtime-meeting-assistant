@@ -85,6 +85,7 @@ type kanbanBoardApp struct {
 	updatedAt        time.Time
 	handledCalls     map[string]struct{}
 
+	callsURL   string
 	model      string
 	pc         *webrtc.PeerConnection
 	events     *webrtc.DataChannel
@@ -135,6 +136,7 @@ var initialKanbanBoardCards = []kanbanCard{
 func newKanbanBoardApp() *kanbanBoardApp {
 	return &kanbanBoardApp{
 		cards:            cloneKanbanCards(initialKanbanBoardCards),
+		callsURL:         realtimeCallsURL,
 		nextCreatedIndex: 1,
 		updatedAt:        time.Now().UTC(),
 		handledCalls:     map[string]struct{}{},
@@ -200,7 +202,11 @@ func (app *kanbanBoardApp) JoinConferenceRoom() error {
 	})
 	events.OnOpen(func() {
 		log.Infof("OpenAI Realtime event channel opened")
-		_ = app.SendEvent(app.sessionUpdateEvent())
+		if err := app.SendEvent(app.sessionUpdateEvent()); err != nil {
+			log.Errorf("Failed to configure Realtime session: %v", err)
+			broadcastKanbanEvent("status", "OpenAI Realtime unavailable")
+			return
+		}
 		broadcastKanbanEvent("status", "Kanban assistant is listening")
 	})
 	events.OnMessage(func(message webrtc.DataChannelMessage) {
@@ -210,7 +216,7 @@ func (app *kanbanBoardApp) JoinConferenceRoom() error {
 	go func() {
 		if err := app.connectRealtimePeer(apiKey, model); err != nil {
 			log.Errorf("Failed to connect OpenAI Realtime peer: %v", err)
-			broadcastKanbanEvent("status", "OpenAI Realtime disabled: "+err.Error())
+			broadcastKanbanEvent("status", "OpenAI Realtime unavailable")
 			_ = peerConnection.Close()
 			return
 		}
@@ -339,7 +345,7 @@ func (app *kanbanBoardApp) createRealtimeCall(apiKey string, model string, offer
 		return "", err
 	}
 
-	request, err := http.NewRequest(http.MethodPost, realtimeCallsURL, bytes.NewReader(body))
+	request, err := http.NewRequest(http.MethodPost, app.callsURL, bytes.NewReader(body))
 	if err != nil {
 		return "", fmt.Errorf("create Realtime request: %w", err)
 	}
@@ -350,14 +356,14 @@ func (app *kanbanBoardApp) createRealtimeCall(apiKey string, model string, offer
 	if err != nil {
 		return "", fmt.Errorf("create Realtime session: %w", err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 
 	answerSDP, err := io.ReadAll(response.Body)
 	if err != nil {
 		return "", fmt.Errorf("read Realtime answer: %w", err)
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("Realtime session failed: status=%s body=%s", response.Status, strings.TrimSpace(string(answerSDP)))
+		return "", fmt.Errorf("create Realtime session: status=%d", response.StatusCode)
 	}
 
 	return string(answerSDP), nil
@@ -605,14 +611,19 @@ func (app *kanbanBoardApp) handleRealtimeEvent(raw []byte) {
 	switch event.Type {
 	case "error":
 		if event.Error != nil {
-			log.Errorf("OpenAI Realtime error code=%s message=%s", event.Error.Code, event.Error.Message)
-			broadcastKanbanEvent("status", event.Error.Message)
+			log.Errorf("OpenAI Realtime error code=%s", event.Error.Code)
+			broadcastKanbanEvent("status", "OpenAI Realtime reported an error")
 		}
 	case "response.output_item.done":
 		if event.Item != nil && event.Item.Type == "function_call" {
 			app.handleToolCall(*event.Item)
 		}
 	case "response.function_call_arguments.done":
+		// Older events may omit the name. Let output_item.done or
+		// response.done supply the complete call before deduplicating it.
+		if strings.TrimSpace(event.Name) == "" {
+			return
+		}
 		app.handleToolCall(kanbanRealtimeOutputItem{
 			Type:      "function_call",
 			Name:      event.Name,

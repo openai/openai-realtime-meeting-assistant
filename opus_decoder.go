@@ -47,8 +47,8 @@ func (decoder *opusDecoder) Decode(data []byte, pcm []int16) (int, error) {
 	if len(pcm) == 0 {
 		return 0, fmt.Errorf("opus decode target buffer is empty")
 	}
-	if cap(pcm)%decoder.channels != 0 {
-		return 0, fmt.Errorf("opus decode target buffer capacity must be a multiple of channels")
+	if len(pcm)%decoder.channels != 0 {
+		return 0, fmt.Errorf("opus decode target buffer length must be a multiple of channels")
 	}
 
 	samplesPerChannel := int(C.opus_decode(
@@ -56,7 +56,7 @@ func (decoder *opusDecoder) Decode(data []byte, pcm []int16) (int, error) {
 		(*C.uchar)(unsafe.Pointer(&data[0])),
 		C.opus_int32(len(data)),
 		(*C.opus_int16)(unsafe.Pointer(&pcm[0])),
-		C.int(cap(pcm)/decoder.channels),
+		C.int(len(pcm)/decoder.channels),
 		0,
 	))
 	if samplesPerChannel < 0 {
