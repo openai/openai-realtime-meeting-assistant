@@ -1,0 +1,11 @@
+{
+  "name": "meeting-assistant-e2e",
+  "private": true,
+  "scripts": {
+    "install-browser": "playwright install --with-deps --only-shell chromium",
+    "test": "node --test room.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0"
+  }
+}

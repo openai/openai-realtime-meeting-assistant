@@ -1,12 +1,14 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"flag"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
-	"text/template"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -15,13 +17,12 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-// nolint
+const maxSignalBytes = 1 << 20
+
 var (
-	addr     = flag.String("addr", ":3000", "http service address")
-	upgrader = websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool { return true },
-	}
-	indexTemplate = &template.Template{}
+	addr = flag.String("addr", ":3000", "http service address")
+	// Use Gorilla's default same-host check for browser requests.
+	upgrader websocket.Upgrader
 
 	// lock for peerConnections and trackLocals
 	listLock        sync.RWMutex
@@ -42,25 +43,31 @@ type websocketMessage struct {
 type peerConnectionState struct {
 	peerConnection *webrtc.PeerConnection
 	websocket      *threadSafeWriter
-	acceptTrack    func(*webrtc.TrackLocalStaticRTP) bool
-	shouldSignal   func(desiredTrackCount int) bool
-	signal         func(gatherComplete <-chan struct{}) error
+	offers         chan struct{}
+	streamID       string
 }
 
-func (p peerConnectionState) acceptsTrack(track *webrtc.TrackLocalStaticRTP) bool {
-	if p.acceptTrack == nil {
-		return true
+// Coalesce changes while another offer is pending. Always reconcile against
+// the current track list after the client answers.
+func (p peerConnectionState) requestOffer() {
+	select {
+	case p.offers <- struct{}{}:
+	default:
 	}
-
-	return p.acceptTrack(track)
 }
 
-func (p peerConnectionState) shouldSignalWithDesiredTrackCount(desiredTrackCount int) bool {
-	if p.shouldSignal == nil {
-		return true
-	}
-
-	return p.shouldSignal(desiredTrackCount)
+func roomHandler(indexHTML []byte) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /websocket", websocketHandler)
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		if _, err := w.Write(indexHTML); err != nil {
+			log.Errorf("Failed to serve index: %v", err)
+		}
+	})
+	return mux
 }
 
 func main() {
@@ -72,7 +79,7 @@ func main() {
 	roomMixer = newAudioMixer()
 	defer roomMixer.close()
 	kanbanApp = newKanbanBoardApp()
-	defer kanbanApp.Close()
+	defer func() { _ = kanbanApp.Close() }()
 	if err := kanbanApp.JoinConferenceRoom(); err != nil {
 		log.Errorf("Kanban Realtime peer disabled: %v", err)
 	}
@@ -82,19 +89,8 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	indexTemplate = template.Must(template.New("").Parse(string(indexHTML)))
 
-	// websocket handler
-	http.HandleFunc("/websocket", websocketHandler)
-
-	// index.html handler
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if err = indexTemplate.Execute(w, "ws://"+r.Host+"/websocket"); err != nil {
-			log.Errorf("Failed to parse index template: %v", err)
-		}
-	})
-
-	// request a keyframe every 3 seconds
+	// Request a keyframe every 3 seconds.
 	go func() {
 		for range time.NewTicker(time.Second * 3).C {
 			dispatchKeyFrame()
@@ -102,7 +98,12 @@ func main() {
 	}()
 
 	// start HTTP server
-	if err = http.ListenAndServe(*addr, nil); err != nil { //nolint: gosec
+	server := &http.Server{
+		Addr:              *addr,
+		Handler:           roomHandler(indexHTML),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	if err := server.ListenAndServe(); err != nil {
 		log.Errorf("Failed to start http server: %v", err)
 	}
 }
@@ -116,26 +117,27 @@ func newPeerConnection() (*webrtc.PeerConnection, error) {
 	return webrtc.NewAPI(webrtc.WithSettingEngine(settingEngine)).NewPeerConnection(webrtc.Configuration{})
 }
 
-// Add to list of tracks and fire renegotation for all PeerConnections.
-func addTrack(t *webrtc.TrackRemote) *webrtc.TrackLocalStaticRTP { // nolint
+// Add to list of tracks and fire renegotiation for all PeerConnections.
+func addTrack(t *webrtc.TrackRemote, streamID string) *webrtc.TrackLocalStaticRTP {
 	listLock.Lock()
 	defer func() {
 		listLock.Unlock()
 		signalPeerConnections()
 	}()
 
-	// Create a new TrackLocal with the same codec as our incoming
-	trackLocal, err := webrtc.NewTrackLocalStaticRTP(t.Codec().RTPCodecCapability, t.ID(), t.StreamID())
+	// Scope outgoing identifiers to the connection. Different clients can
+	// advertise identical track and stream identifiers.
+	trackLocal, err := webrtc.NewTrackLocalStaticRTP(t.Codec().RTPCodecCapability, streamID+"-"+t.Kind().String(), streamID)
 	if err != nil {
 		panic(err)
 	}
 
-	trackLocals[t.ID()] = trackLocal
+	trackLocals[trackLocal.ID()] = trackLocal
 
 	return trackLocal
 }
 
-// Remove from list of tracks and fire renegotation for all PeerConnections.
+// Remove from list of tracks and fire renegotiation for all PeerConnections.
 func removeTrack(t *webrtc.TrackLocalStaticRTP) {
 	listLock.Lock()
 	defer func() {
@@ -143,184 +145,128 @@ func removeTrack(t *webrtc.TrackLocalStaticRTP) {
 		signalPeerConnections()
 	}()
 
-	delete(trackLocals, t.ID())
+	if trackLocals[t.ID()] == t {
+		delete(trackLocals, t.ID())
+	}
 }
 
 // signalPeerConnections updates each PeerConnection so that it is getting all the expected media tracks.
-func signalPeerConnections() { // nolint
-	listLock.Lock()
-	defer func() {
-		listLock.Unlock()
-		dispatchKeyFrame()
-	}()
-
-	attemptSync := func() (tryAgain bool) {
-		for i := range peerConnections {
-			if peerConnections[i].peerConnection.ConnectionState() == webrtc.PeerConnectionStateClosed {
-				peerConnections = append(peerConnections[:i], peerConnections[i+1:]...)
-
-				return true // We modified the slice, start from the beginning
-			}
-
-			peer := &peerConnections[i]
-
-			desiredTrackCount := 0
-			for _, trackLocal := range trackLocals {
-				if peer.acceptsTrack(trackLocal) {
-					desiredTrackCount++
-				}
-			}
-			if !peer.shouldSignalWithDesiredTrackCount(desiredTrackCount) {
-				continue
-			}
-
-			// map of sender we already are seanding, so we don't double send
-			existingSenders := map[string]bool{}
-
-			for _, sender := range peer.peerConnection.GetSenders() {
-				if sender.Track() == nil {
-					continue
-				}
-
-				trackID := sender.Track().ID()
-				existingSenders[trackID] = true
-
-				// If we have a RTPSender that doesn't map to a existing track remove and signal
-				trackLocal, ok := trackLocals[trackID]
-				if !ok || !peer.acceptsTrack(trackLocal) {
-					if err := peer.peerConnection.RemoveTrack(sender); err != nil {
-						return true
-					}
-				}
-			}
-
-			// Don't receive videos we are sending, make sure we don't have loopback
-			for _, receiver := range peer.peerConnection.GetReceivers() {
-				if receiver.Track() == nil {
-					continue
-				}
-
-				existingSenders[receiver.Track().ID()] = true
-			}
-
-			// Add all track we aren't sending yet to the PeerConnection
-			for trackID, trackLocal := range trackLocals {
-				if !peer.acceptsTrack(trackLocal) {
-					continue
-				}
-
-				if _, ok := existingSenders[trackID]; !ok {
-					if _, err := peer.peerConnection.AddTrack(trackLocal); err != nil {
-						return true
-					}
-				}
-			}
-
-			offer, err := peer.peerConnection.CreateOffer(nil)
-			if err != nil {
-				return true
-			}
-
-			var gatherComplete <-chan struct{}
-			if peer.signal != nil {
-				gatherComplete = webrtc.GatheringCompletePromise(peer.peerConnection)
-			}
-
-			if err = peer.peerConnection.SetLocalDescription(offer); err != nil {
-				return true
-			}
-
-			if peer.signal != nil {
-				if err = peer.signal(gatherComplete); err != nil {
-					log.Errorf("Failed to signal peer: %v", err)
-					return true
-				}
-
-				continue
-			}
-
-			offerString, err := json.Marshal(offer)
-			if err != nil {
-				log.Errorf("Failed to marshal offer to json: %v", err)
-
-				return true
-			}
-
-			log.Infof("Send offer to client: %v", offer)
-
-			if err = peer.websocket.WriteJSON(&websocketMessage{
-				Event: "offer",
-				Data:  string(offerString),
-			}); err != nil {
-				return true
-			}
-		}
-
-		return tryAgain
-	}
-
-	for syncAttempt := 0; ; syncAttempt++ {
-		if syncAttempt == 25 {
-			// Release the lock and attempt a sync in 3 seconds. We might be blocking a RemoveTrack or AddTrack
-			go func() {
-				time.Sleep(time.Second * 3)
-				signalPeerConnections()
-			}()
-
-			return
-		}
-
-		if !attemptSync() {
-			break
-		}
+func signalPeerConnections() {
+	listLock.RLock()
+	defer listLock.RUnlock()
+	for _, peer := range peerConnections {
+		peer.requestOffer()
 	}
 }
 
-// dispatchKeyFrame sends a keyframe to all PeerConnections, used everytime a new user joins the call.
-func dispatchKeyFrame() {
-	listLock.Lock()
-	defer listLock.Unlock()
+// Only the peer's own worker writes offers. Never wait on a socket or Pion
+// while holding the room lock.
+func (p peerConnectionState) syncTracks() error {
+	pc := p.peerConnection
+	if pc.SignalingState() != webrtc.SignalingStateStable {
+		return nil
+	}
 
-	for i := range peerConnections {
-		for _, receiver := range peerConnections[i].peerConnection.GetReceivers() {
-			if receiver.Track() == nil {
+	listLock.RLock()
+	wanted := maps.Clone(trackLocals)
+	listLock.RUnlock()
+	for id, track := range wanted {
+		if track.StreamID() == p.streamID {
+			delete(wanted, id)
+		}
+	}
+
+	changed := pc.LocalDescription() == nil
+	for _, sender := range pc.GetSenders() {
+		track := sender.Track()
+		if track == nil {
+			continue
+		}
+		if wanted[track.ID()] == track {
+			delete(wanted, track.ID())
+			continue
+		}
+		if err := pc.RemoveTrack(sender); err != nil {
+			return err
+		}
+		changed = true
+	}
+	for _, track := range wanted {
+		sender, err := pc.AddTrack(track)
+		if err != nil {
+			return err
+		}
+		go drainRTCP(sender)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(offer)
+	if err != nil {
+		return err
+	}
+
+	// SetLocalDescription starts trickle ICE. Send the offer before allowing
+	// candidate callbacks to write to the socket.
+	p.websocket.Lock()
+	defer p.websocket.Unlock()
+	if err := pc.SetLocalDescription(offer); err != nil {
+		return err
+	}
+	return p.websocket.writeJSONLocked(websocketMessage{Event: "offer", Data: string(data)})
+}
+
+// Ask each video source to send a fresh keyframe.
+func dispatchKeyFrame() {
+	listLock.RLock()
+	peers := slices.Clone(peerConnections)
+	listLock.RUnlock()
+	for _, peer := range peers {
+		for _, receiver := range peer.peerConnection.GetReceivers() {
+			track := receiver.Track()
+			if track == nil || track.Kind() != webrtc.RTPCodecTypeVideo {
 				continue
 			}
-
-			_ = peerConnections[i].peerConnection.WriteRTCP([]rtcp.Packet{
-				&rtcp.PictureLossIndication{
-					MediaSSRC: uint32(receiver.Track().SSRC()),
-				},
+			_ = peer.peerConnection.WriteRTCP([]rtcp.Packet{
+				&rtcp.PictureLossIndication{MediaSSRC: uint32(track.SSRC())},
 			})
 		}
 	}
 }
 
 // Handle incoming websockets.
-func websocketHandler(w http.ResponseWriter, r *http.Request) { // nolint
+func websocketHandler(w http.ResponseWriter, r *http.Request) {
 	// Upgrade HTTP request to Websocket
 	unsafeConn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Errorf("Failed to upgrade HTTP to Websocket: ", err)
+		log.Errorf("Failed to upgrade HTTP to Websocket: %v", err)
 
 		return
 	}
 
-	c := &threadSafeWriter{unsafeConn, sync.Mutex{}} // nolint
-
-	// When this frame returns close the Websocket
-	defer c.Close() //nolint
+	c := &threadSafeWriter{Conn: unsafeConn}
+	c.SetReadLimit(maxSignalBytes)
+	defer func() { _ = c.Close() }()
+	if err := c.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		return
+	}
 
 	// Create new PeerConnection
 	peerConnection, err := newPeerConnection()
 	if err != nil {
-		log.Errorf("Failed to creates a PeerConnection: %v", err)
+		log.Errorf("Failed to create a PeerConnection: %v", err)
 
 		return
 	}
 
 	// When this frame returns close the PeerConnection
-	defer peerConnection.Close() //nolint
+	defer func() { _ = peerConnection.Close() }()
 
 	// Accept one audio and one video track incoming
 	for _, typ := range []webrtc.RTPCodecType{webrtc.RTPCodecTypeVideo, webrtc.RTPCodecTypeAudio} {
@@ -333,19 +279,34 @@ func websocketHandler(w http.ResponseWriter, r *http.Request) { // nolint
 		}
 	}
 
-	// Add our new PeerConnection to global list
-	listLock.Lock()
-	peerConnections = append(peerConnections, peerConnectionState{
+	peer := peerConnectionState{
 		peerConnection: peerConnection,
 		websocket:      c,
-	})
-	listLock.Unlock()
-
-	if err := sendKanbanEvent(c, "board", kanbanApp.snapshotState()); err != nil {
-		log.Errorf("Failed to send Kanban board state: %v", err)
+		offers:         make(chan struct{}, 1),
+		streamID:       rand.Text(),
 	}
-	if err := sendKanbanEvent(c, "status", "Connected to conference room"); err != nil {
-		log.Errorf("Failed to send Kanban status: %v", err)
+	// Register with the writer locked so newer broadcasts cannot arrive
+	// before the initial board and then be overwritten by a stale snapshot.
+	c.Lock()
+	listLock.Lock()
+	peerConnections = append(peerConnections, peer)
+	listLock.Unlock()
+	defer func() {
+		listLock.Lock()
+		peerConnections = slices.DeleteFunc(peerConnections, func(other peerConnectionState) bool {
+			return other.peerConnection == peerConnection
+		})
+		listLock.Unlock()
+	}()
+
+	err = sendKanbanEventLocked(c, "board", kanbanApp.snapshotState())
+	if err == nil {
+		err = sendKanbanEventLocked(c, "status", "Connected to conference room")
+	}
+	c.Unlock()
+	if err != nil {
+		log.Errorf("Failed to initialize board: %v", err)
+		return
 	}
 
 	// Trickle ICE. Emit server candidate to client
@@ -362,8 +323,6 @@ func websocketHandler(w http.ResponseWriter, r *http.Request) { // nolint
 			return
 		}
 
-		log.Infof("Send candidate to client: %s", candidateString)
-
 		if writeErr := c.WriteJSON(&websocketMessage{
 			Event: "candidate",
 			Data:  string(candidateString),
@@ -372,33 +331,22 @@ func websocketHandler(w http.ResponseWriter, r *http.Request) { // nolint
 		}
 	})
 
-	// If PeerConnection is closed remove it from global list
-	peerConnection.OnConnectionStateChange(func(p webrtc.PeerConnectionState) {
-		log.Infof("Connection state change: %s", p)
-
-		switch p {
-		case webrtc.PeerConnectionStateFailed:
-			if err := peerConnection.Close(); err != nil {
-				log.Errorf("Failed to close PeerConnection: %v", err)
-			}
-		case webrtc.PeerConnectionStateClosed:
-			signalPeerConnections()
-		default:
+	peerConnection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateFailed {
+			_ = c.Close()
 		}
 	})
 
 	peerConnection.OnTrack(func(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		log.Infof("Got remote track: Kind=%s, ID=%s, PayloadType=%d", t.Kind(), t.ID(), t.PayloadType())
-
 		// Create a track to fan out our incoming media to all browser peers.
-		trackLocal := addTrack(t)
+		trackLocal := addTrack(t, peer.streamID)
 		defer removeTrack(trackLocal)
 
 		audioDecoder, audioChannels, err := newRoomAudioDecoder(t)
 		if err != nil {
-			log.Errorf("Failed to create audio decoder for track=%s: %v", t.ID(), err)
+			log.Errorf("Failed to create audio decoder for track=%s: %v", trackLocal.ID(), err)
 		}
-		audioTrackKey := roomAudioTrackKey(t)
+		audioTrackKey := trackLocal.ID()
 		if audioDecoder != nil {
 			defer roomMixer.removeTrack(audioTrackKey)
 		}
@@ -413,7 +361,7 @@ func websocketHandler(w http.ResponseWriter, r *http.Request) { // nolint
 			if audioDecoder != nil {
 				pcm, decodeErr := decodeOpusToRoomPCM(audioDecoder, audioDecodeBuffer, audioChannels, packet.Payload)
 				if decodeErr != nil {
-					log.Errorf("Failed to decode room audio for track=%s: %v", t.ID(), decodeErr)
+					log.Errorf("Failed to decode room audio for track=%s: %v", trackLocal.ID(), decodeErr)
 				} else {
 					roomMixer.submit(audioTrackKey, pcm)
 				}
@@ -422,9 +370,9 @@ func websocketHandler(w http.ResponseWriter, r *http.Request) { // nolint
 			packet.Extension = false
 			packet.Extensions = nil
 
-			if err = trackLocal.WriteRTP(packet); err != nil {
-				return
-			}
+			// A departing subscriber can fail a write after other subscribers
+			// received the packet. Only stop forwarding when the publisher exits.
+			_ = trackLocal.WriteRTP(packet)
 		}
 	})
 
@@ -432,23 +380,33 @@ func websocketHandler(w http.ResponseWriter, r *http.Request) { // nolint
 		log.Infof("ICE connection state changed: %s", is)
 	})
 
-	// Signal for the new PeerConnection
-	signalPeerConnections()
-
-	message := &websocketMessage{}
-	for {
-		_, raw, err := c.ReadMessage()
-		if err != nil {
-			log.Errorf("Failed to read message: %v", err)
-
-			return
+	// Serialize local offers with the entire application of remote answers.
+	var negotiation sync.Mutex
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-peer.offers:
+				negotiation.Lock()
+				signalErr := peer.syncTracks()
+				negotiation.Unlock()
+				if signalErr != nil {
+					log.Errorf("Failed to signal peer: %v", signalErr)
+					_ = c.Close()
+					return
+				}
+			}
 		}
+	}()
+	peer.requestOffer()
 
-		log.Infof("Got message: %s", raw)
-
-		if err := json.Unmarshal(raw, &message); err != nil {
-			log.Errorf("Failed to unmarshal json to message: %v", err)
-
+	for {
+		var message websocketMessage
+		messageType, raw, err := c.ReadMessage()
+		if err != nil || messageType != websocket.TextMessage || json.Unmarshal(raw, &message) != nil {
 			return
 		}
 
@@ -460,8 +418,6 @@ func websocketHandler(w http.ResponseWriter, r *http.Request) { // nolint
 
 				return
 			}
-
-			log.Infof("Got candidate: %v", candidate)
 
 			if err := peerConnection.AddICECandidate(candidate); err != nil {
 				log.Errorf("Failed to add ICE candidate: %v", err)
@@ -476,15 +432,23 @@ func websocketHandler(w http.ResponseWriter, r *http.Request) { // nolint
 				return
 			}
 
-			log.Infof("Got answer: %v", answer)
-
-			if err := peerConnection.SetRemoteDescription(answer); err != nil {
+			if answer.Type != webrtc.SDPTypeAnswer {
+				return
+			}
+			negotiation.Lock()
+			err := peerConnection.SetRemoteDescription(answer)
+			negotiation.Unlock()
+			if err != nil {
 				log.Errorf("Failed to set remote description: %v", err)
 
 				return
 			}
+			if err := c.SetReadDeadline(time.Time{}); err != nil {
+				return
+			}
+			peer.requestOffer()
 		default:
-			log.Errorf("unknown message: %+v", message)
+			return
 		}
 	}
 }
@@ -499,5 +463,12 @@ func (t *threadSafeWriter) WriteJSON(v any) error {
 	t.Lock()
 	defer t.Unlock()
 
+	return t.writeJSONLocked(v)
+}
+
+func (t *threadSafeWriter) writeJSONLocked(v any) error {
+	if err := t.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
 	return t.Conn.WriteJSON(v)
 }

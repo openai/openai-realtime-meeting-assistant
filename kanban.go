@@ -980,7 +980,7 @@ func mustMarshalJSON(value any) string {
 	return string(raw)
 }
 
-func sendKanbanEvent(websocket *threadSafeWriter, event string, data any) error {
+func sendKanbanEventLocked(websocket *threadSafeWriter, event string, data any) error {
 	raw, err := json.Marshal(map[string]any{
 		"event": event,
 		"data":  data,
@@ -989,7 +989,7 @@ func sendKanbanEvent(websocket *threadSafeWriter, event string, data any) error 
 		return err
 	}
 
-	return websocket.WriteJSON(&websocketMessage{
+	return websocket.writeJSONLocked(&websocketMessage{
 		Event: "kanban",
 		Data:  string(raw),
 	})
