@@ -14,7 +14,7 @@ import (
 )
 
 func TestRoomPage(t *testing.T) {
-	handler := roomHandler([]byte("room"))
+	handler := roomHandler([]byte("room"), nil)
 	var requests sync.WaitGroup
 	for range 16 {
 		requests.Add(1)
@@ -33,7 +33,7 @@ func TestRoomPage(t *testing.T) {
 func TestRoomSignaling(t *testing.T) {
 	t.Setenv("PION_NAT1TO1_IP", "")
 	kanbanApp = newKanbanBoardApp()
-	server := httptest.NewServer(roomHandler(nil))
+	server := httptest.NewServer(roomHandler(nil, nil))
 	defer server.Close()
 	url := "ws" + strings.TrimPrefix(server.URL, "http") + "/websocket"
 

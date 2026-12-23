@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict')
 const { execFileSync, spawn } = require('node:child_process')
+const { createSocket } = require('node:dgram')
 const { once } = require('node:events')
 const { existsSync, mkdtempSync, rmSync } = require('node:fs')
 const { createServer } = require('node:net')
@@ -9,7 +10,7 @@ const { test } = require('node:test')
 const { setTimeout: delay } = require('node:timers/promises')
 const { chromium } = require('playwright')
 
-async function startServer(t) {
+async function startServer(t, env = {}) {
   let cwd = join(__dirname, '..')
   let binary = process.env.MEETING_ASSISTANT_BIN
   if (!binary) {
@@ -26,7 +27,7 @@ async function startServer(t) {
   const url = `http://${addr}`
   listener.close()
   await once(listener, 'close')
-  const server = spawn(binary, ['-addr', addr], { cwd, stdio: 'inherit', env: { PATH: process.env.PATH } })
+  const server = spawn(binary, ['-addr', addr], { cwd, stdio: 'inherit', env: { PATH: process.env.PATH, ...env } })
   t.after(() => server.kill())
   await once(server, 'spawn')
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -77,8 +78,7 @@ async function leaveRoom(page) {
   )
 }
 
-test('two participants exchange media, view cards, leave and rejoin', async t => {
-  const url = await startServer(t)
+async function startBrowser(t) {
   const browser = await chromium.launch({
     args: [
       '--use-fake-device-for-media-stream',
@@ -87,6 +87,12 @@ test('two participants exchange media, view cards, leave and rejoin', async t =>
     ]
   })
   t.after(() => browser.close())
+  return browser
+}
+
+test('two participants exchange media, view cards, leave and rejoin', async t => {
+  const url = await startServer(t)
+  const browser = await startBrowser(t)
   const errors = []
   const pages = await Promise.all(
     [1, 2].map(async () => {
@@ -98,6 +104,9 @@ test('two participants exchange media, view cards, leave and rejoin', async t =>
     })
   )
   await Promise.all(pages.map(joinRoom))
+  for (const page of pages) {
+    assert.deepEqual(await page.evaluate(() => pc.getConfiguration().iceServers), [])
+  }
   await Promise.all(pages.map(expectRemoteMedia))
   await leaveRoom(pages[1])
   await pages[0].locator('#videoStack video:not(#localVideo)').waitFor({ state: 'detached' })
@@ -105,4 +114,32 @@ test('two participants exchange media, view cards, leave and rejoin', async t =>
   await Promise.all(pages.map(expectRemoteMedia))
   await Promise.all(pages.map(leaveRoom))
   assert.deepEqual(errors, [])
+})
+
+test('a failed configuration can be retried and STUN is opt-in', async t => {
+  // Observe a binding request without sending any packets to a public STUN service.
+  const socket = createSocket('udp4')
+  t.after(() => socket.close())
+  socket.bind(0, '127.0.0.1')
+  await once(socket, 'listening')
+  const stun = `stun:127.0.0.1:${socket.address().port}`
+  const url = await startServer(t, { BROWSER_STUN_URLS: stun })
+  const browser = await startBrowser(t)
+  const page = await browser.newPage({ permissions: ['camera', 'microphone'] })
+  await page.goto(url)
+  await page.route('**/ice-servers', route => route.fulfill({ status: 503 }), { times: 1 })
+  await page.click('#join')
+  await page.getByText('Could not load the meeting network settings. Please try again.').waitFor()
+  assert.equal(await page.evaluate(() => localVideo.srcObject), null)
+  assert.equal(await page.isEnabled('#join'), true)
+
+  const [[packet]] = await Promise.all([
+    once(socket, 'message', { signal: AbortSignal.timeout(15000) }),
+    joinRoom(page)
+  ])
+  assert.equal(packet.readUInt16BE(0), 1) // Binding request
+  assert.equal(packet.readUInt32BE(4), 0x2112a442) // STUN magic cookie
+  await page.waitForFunction(() => pc.connectionState === 'connected')
+  assert.deepEqual(await page.evaluate(() => pc.getConfiguration().iceServers.flatMap(s => s.urls)), [stun])
+  await leaveRoom(page)
 })

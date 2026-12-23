@@ -56,8 +56,20 @@ func (p peerConnectionState) requestOffer() {
 	}
 }
 
-func roomHandler(indexHTML []byte) http.Handler {
+func roomHandler(indexHTML []byte, stunURLs []string) http.Handler {
+	iceServers := []browserICEServer{}
+	if len(stunURLs) > 0 {
+		iceServers = append(iceServers, browserICEServer{URLs: stunURLs})
+	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ice-servers", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if err := json.NewEncoder(w).Encode(iceServers); err != nil {
+			log.Errorf("Failed to serve browser ICE configuration: %v", err)
+		}
+	})
 	mux.HandleFunc("GET /websocket", websocketHandler)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -73,6 +85,12 @@ func roomHandler(indexHTML []byte) http.Handler {
 func main() {
 	// Parse the flags passed to program
 	flag.Parse()
+
+	stunURLs, err := browserSTUNURLs(os.Getenv("BROWSER_STUN_URLS"))
+	if err != nil {
+		log.Errorf("%v", err)
+		os.Exit(1)
+	}
 
 	// Init other state
 	trackLocals = map[string]*webrtc.TrackLocalStaticRTP{}
@@ -100,7 +118,7 @@ func main() {
 	// start HTTP server
 	server := &http.Server{
 		Addr:              *addr,
-		Handler:           roomHandler(indexHTML),
+		Handler:           roomHandler(indexHTML, stunURLs),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	if err := server.ListenAndServe(); err != nil {

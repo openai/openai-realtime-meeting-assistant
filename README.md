@@ -72,6 +72,23 @@ When the server starts, it creates the OpenAI Realtime peer if `OPENAI_API_KEY` 
 5. Open the same URL in another browser tab or on another device to join as another participant.
 6. Click **Leave** to disconnect that browser from the room and stop its local media tracks.
 
+### Connecting across networks
+
+By default, browsers use local ICE candidates and contact no external STUN or TURN service. For a meeting across networks, serve the app over HTTPS so remote browsers can use the camera and microphone.
+
+To let browsers discover their public address, set `BROWSER_STUN_URLS` before starting the server. Replace the example hosts with STUN servers you trust.
+
+```sh
+export BROWSER_STUN_URLS='stun:stun.example.org:3478,stun:backup.example.org:3478'
+go run .
+```
+
+The setting accepts comma-separated `stun:host[:port]` URLs. Each participant's browser contacts the configured servers when joining, exposing its public IP address to their operators. Tell participants which providers you use. The list is public. Do not put credentials in it.
+
+If the **meeting server** is behind one-to-one NAT, set `PION_NAT1TO1_IP` to its public IP and ensure that WebRTC traffic can reach it. This setting controls Pion's advertised address independently of the browser configuration.
+
+STUN cannot relay media when a firewall blocks direct connections. If you need TURN, route `GET /ice-servers` on the same origin to an authenticated service that issues short-lived credentials. Return a JSON array of [RTCIceServer](https://developer.mozilla.org/en-US/docs/Web/API/RTCIceServer) objects with `Cache-Control: no-store`. Include any desired STUN URLs in that response too. The browser requests the list on every join. The demo itself only serves credential-free STUN URLs.
+
 ## Demo flow
 
 **Use headphones or keep speaker volume low to avoid echo. Background audio can be picked up by the meeting mix and interpreted as board updates.**
