@@ -250,7 +250,7 @@ func (app *kanbanBoardApp) connectRealtimePeer(apiKey string, model string) erro
 	app.mu.Unlock()
 
 	if peerConnection == nil {
-		return fmt.Errorf("Realtime peer connection is unavailable")
+		return fmt.Errorf("the Realtime peer connection is unavailable")
 	}
 
 	offer, err := peerConnection.CreateOffer(nil)
@@ -266,7 +266,7 @@ func (app *kanbanBoardApp) connectRealtimePeer(apiKey string, model string) erro
 
 	localDescription := peerConnection.LocalDescription()
 	if localDescription == nil || strings.TrimSpace(localDescription.SDP) == "" {
-		return fmt.Errorf("Realtime peer connection did not produce a local description")
+		return fmt.Errorf("the Realtime peer connection did not produce a local description")
 	}
 
 	answerSDP, err := app.createRealtimeCall(apiKey, model, localDescription.SDP)
@@ -302,7 +302,7 @@ func (app *kanbanBoardApp) WriteMixedPCM(roomPCM []int16) error {
 	app.mu.Unlock()
 
 	if inputTrack == nil || inputEnc == nil {
-		return fmt.Errorf("Realtime mixed audio input is unavailable")
+		return fmt.Errorf("the Realtime mixed audio input is unavailable")
 	}
 
 	for offset := 0; offset < len(roomPCM); offset += roomAudioMixFrameSize {
@@ -350,14 +350,14 @@ func (app *kanbanBoardApp) createRealtimeCall(apiKey string, model string, offer
 	if err != nil {
 		return "", fmt.Errorf("create Realtime session: %w", err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 
 	answerSDP, err := io.ReadAll(response.Body)
 	if err != nil {
 		return "", fmt.Errorf("read Realtime answer: %w", err)
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("Realtime session failed: status=%s body=%s", response.Status, strings.TrimSpace(string(answerSDP)))
+		return "", fmt.Errorf("create Realtime session: status=%d", response.StatusCode)
 	}
 
 	return string(answerSDP), nil
@@ -394,7 +394,7 @@ func (app *kanbanBoardApp) SendEvent(payload any) error {
 	events := app.events
 	app.mu.Unlock()
 	if events == nil || events.ReadyState() != webrtc.DataChannelStateOpen {
-		return fmt.Errorf("Realtime event channel is unavailable")
+		return fmt.Errorf("the Realtime event channel is unavailable")
 	}
 
 	return events.SendText(string(raw))
