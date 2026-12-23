@@ -6,6 +6,6 @@
     "test": "node --test room.cjs"
   },
   "devDependencies": {
-    "playwright": "1.66.0"
+    "playwright": "1.66.1"
   }
 }
