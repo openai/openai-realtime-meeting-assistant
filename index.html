@@ -769,7 +769,24 @@
             leaveButton.disabled = false
             setStatus('Connected')
           }
-          ws.onmessage = event => handleSignal(JSON.parse(event.data))
+          const socket = ws
+          const peer = pc
+          let signaling = Promise.resolve()
+          ws.onmessage = event => {
+            // Offers and ICE candidates must be applied in receive order.
+            signaling = signaling
+              .then(() => {
+                if (socket === ws) {
+                  return handleSignal(JSON.parse(event.data), peer, socket)
+                }
+              })
+              .catch(error => {
+                if (socket === ws) {
+                  setLog(error.message || String(error))
+                  leaveRoom()
+                }
+              })
+          }
           ws.onclose = () => leaveRoom()
           ws.onerror = () => setLog('WebSocket error')
         } catch (error) {
@@ -778,19 +795,19 @@
         }
       }
 
-      async function handleSignal(message) {
+      async function handleSignal(message, peer, socket) {
         switch (message.event) {
           case 'offer': {
             const offer = JSON.parse(message.data)
-            await pc.setRemoteDescription(offer)
-            const answer = await pc.createAnswer()
-            await pc.setLocalDescription(answer)
-            ws.send(JSON.stringify({ event: 'answer', data: JSON.stringify(answer) }))
+            await peer.setRemoteDescription(offer)
+            const answer = await peer.createAnswer()
+            await peer.setLocalDescription(answer)
+            socket.send(JSON.stringify({ event: 'answer', data: JSON.stringify(answer) }))
             break
           }
           case 'candidate': {
             const candidate = JSON.parse(message.data)
-            await pc.addIceCandidate(candidate)
+            await peer.addIceCandidate(candidate)
             break
           }
           case 'kanban':
@@ -1331,12 +1348,19 @@
         joinButton.disabled = false
         leaveButton.disabled = true
 
-        if (ws && ws.readyState !== WebSocket.CLOSED) {
+        if (ws) {
+          ws.onopen = null
+          ws.onmessage = null
+          ws.onclose = null
+          ws.onerror = null
           ws.close()
         }
         ws = undefined
 
         if (pc) {
+          pc.ontrack = null
+          pc.onicecandidate = null
+          pc.onconnectionstatechange = null
           pc.close()
         }
         pc = undefined

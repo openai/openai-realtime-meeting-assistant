@@ -213,10 +213,6 @@ func clampPCM16(sample int32) int16 {
 	}
 }
 
-func roomAudioTrackKey(remoteTrack *webrtc.TrackRemote) string {
-	return fmt.Sprintf("%s:%s:%d", remoteTrack.StreamID(), remoteTrack.ID(), remoteTrack.SSRC())
-}
-
 func newRoomAudioDecoder(remoteTrack *webrtc.TrackRemote) (*opusDecoder, int, error) {
 	if remoteTrack.Kind() != webrtc.RTPCodecTypeAudio {
 		return nil, 0, nil
