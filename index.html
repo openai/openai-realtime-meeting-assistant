@@ -759,7 +759,9 @@
             }
           }
 
-          localStream.getTracks().forEach(track => pc.addTrack(track, localStream))
+          for (const track of localStream.getTracks()) {
+            pc.addTrack(track, localStream)
+          }
 
           const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
           ws = new WebSocket(`${scheme}://${window.location.host}/websocket`)
@@ -847,38 +849,38 @@
       }
 
       function renderBoard(changes = { moved: new Set(), completed: new Set(), messages: [], commentPreviews: [] }) {
-        boardEl.replaceChildren(...statuses.map(status => {
-          const columnCards = cards.filter(card => card.status === status)
-          const column = document.createElement('section')
-          column.className = 'column'
-          column.setAttribute('aria-label', `${status} cards`)
+        boardEl.replaceChildren(
+          ...statuses.map(status => {
+            const columnCards = cards.filter(card => card.status === status)
+            const column = document.createElement('section')
+            column.className = 'column'
+            column.setAttribute('aria-label', `${status} cards`)
 
-          const header = document.createElement('header')
-          const title = document.createElement('h2')
-          title.textContent = status
-          const count = document.createElement('span')
-          count.className = 'count'
-          count.textContent = String(columnCards.length)
-          header.append(title, count)
+            const header = document.createElement('header')
+            const title = document.createElement('h2')
+            title.textContent = status
+            const count = document.createElement('span')
+            count.className = 'count'
+            count.textContent = String(columnCards.length)
+            header.append(title, count)
 
-          const stack = document.createElement('div')
-          stack.className = 'stack'
-          if (columnCards.length === 0) {
-            const empty = document.createElement('div')
-            empty.className = 'empty'
-            empty.textContent = 'Empty'
-            stack.appendChild(empty)
-          } else {
-            stack.append(...columnCards.map(card => renderCard(
-              card,
-              changes.moved.has(card.id),
-              changes.completed.has(card.id)
-            )))
-          }
+            const stack = document.createElement('div')
+            stack.className = 'stack'
+            if (columnCards.length === 0) {
+              const empty = document.createElement('div')
+              empty.className = 'empty'
+              empty.textContent = 'Empty'
+              stack.appendChild(empty)
+            } else {
+              stack.append(
+                ...columnCards.map(card => renderCard(card, changes.moved.has(card.id), changes.completed.has(card.id)))
+              )
+            }
 
-          column.append(header, stack)
-          return column
-        }))
+            column.append(header, stack)
+            return column
+          })
+        )
       }
 
       function renderCard(card, moved = false, completed = false) {
@@ -916,14 +918,16 @@
           const tags = document.createElement('ul')
           tags.className = 'tags'
           tags.setAttribute('aria-label', `${card.title} tags`)
-          tags.append(...card.tags.map(tag => {
-            const item = document.createElement('li')
-            const colors = tagColors(tag)
-            item.style.setProperty('--tag-bg', colors.background)
-            item.style.setProperty('--tag-color', colors.color)
-            item.textContent = tag
-            return item
-          }))
+          tags.append(
+            ...card.tags.map(tag => {
+              const item = document.createElement('li')
+              const colors = tagColors(tag)
+              item.style.setProperty('--tag-bg', colors.background)
+              item.style.setProperty('--tag-color', colors.color)
+              item.textContent = tag
+              return item
+            })
+          )
           article.appendChild(tags)
         }
 
@@ -1072,14 +1076,16 @@
         const tags = document.createElement('ul')
         tags.className = 'tags'
         tags.setAttribute('aria-label', `${card.title || 'Card'} tags`)
-        tags.append(...(card.tags || []).map(tag => {
-          const item = document.createElement('li')
-          const colors = tagColors(tag)
-          item.style.setProperty('--tag-bg', colors.background)
-          item.style.setProperty('--tag-color', colors.color)
-          item.textContent = tag
-          return item
-        }))
+        tags.append(
+          ...(card.tags || []).map(tag => {
+            const item = document.createElement('li')
+            const colors = tagColors(tag)
+            item.style.setProperty('--tag-bg', colors.background)
+            item.style.setProperty('--tag-color', colors.color)
+            item.textContent = tag
+            return item
+          })
+        )
         return tags
       }
 
@@ -1175,7 +1181,12 @@
           return ''
         }
         if (previous && next.startsWith(previous)) {
-          return next.slice(previous.length).replace(/^[\s:;,.|-]+/, '').trim() || next
+          return (
+            next
+              .slice(previous.length)
+              .replace(/^[\s:;,.|-]+/, '')
+              .trim() || next
+          )
         }
         return next
       }
@@ -1331,12 +1342,16 @@
         pc = undefined
 
         if (localStream) {
-          localStream.getTracks().forEach(track => track.stop())
+          for (const track of localStream.getTracks()) {
+            track.stop()
+          }
         }
         localStream = undefined
         localVideo.srcObject = null
 
-        remoteElements.forEach(tile => tile.remove())
+        for (const tile of remoteElements.values()) {
+          tile.remove()
+        }
         remoteElements.clear()
         setStatus('Not connected')
       }

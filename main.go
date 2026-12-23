@@ -72,7 +72,7 @@ func main() {
 	roomMixer = newAudioMixer()
 	defer roomMixer.close()
 	kanbanApp = newKanbanBoardApp()
-	defer kanbanApp.Close()
+	defer func() { _ = kanbanApp.Close() }()
 	if err := kanbanApp.JoinConferenceRoom(); err != nil {
 		log.Errorf("Kanban Realtime peer disabled: %v", err)
 	}
