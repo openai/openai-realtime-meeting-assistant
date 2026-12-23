@@ -41,7 +41,7 @@ It is implemented as a Go application using Pion WebRTC, Gorilla WebSocket, Opus
 
 4. **Install dependencies:**
 
-   You need Go 1.24 or newer and the Opus library available through `pkg-config`.
+   You need Go 1.26 or newer and the Opus library available through `pkg-config`.
 
    ```bash
    brew install opus pkg-config
