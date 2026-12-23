@@ -97,8 +97,8 @@ func main() {
 	roomMixer = newAudioMixer()
 	defer roomMixer.close()
 	kanbanApp = newKanbanBoardApp()
-	defer func() { _ = kanbanApp.Close() }()
-	if err := kanbanApp.JoinConferenceRoom(); err != nil {
+	defer kanbanApp.Close()
+	if err := kanbanApp.JoinConferenceRoom(roomMixer); err != nil {
 		log.Errorf("Kanban Realtime peer disabled: %v", err)
 	}
 
@@ -325,13 +325,16 @@ func websocketHandler(w http.ResponseWriter, r *http.Request) {
 
 	err = sendKanbanEventLocked(c, "board", kanbanApp.snapshotState())
 	if err == nil {
-		err = sendKanbanEventLocked(c, "status", "Connected to conference room")
+		err = sendKanbanEventLocked(c, "status", kanbanApp.assistantStatus())
 	}
 	c.Unlock()
 	if err != nil {
 		log.Errorf("Failed to initialize board: %v", err)
 		return
 	}
+
+	leave := kanbanApp.participantJoined()
+	defer leave()
 
 	// Trickle ICE. Emit server candidate to client
 	peerConnection.OnICECandidate(func(i *webrtc.ICECandidate) {

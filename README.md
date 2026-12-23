@@ -63,7 +63,9 @@ It is implemented as a Go application using Pion WebRTC, Gorilla WebSocket, Opus
 
 ### Start a session
 
-When the server starts, it creates the OpenAI Realtime peer if `OPENAI_API_KEY` is configured. If the key is missing or the Realtime connection fails, the browser room still loads, but the Kanban assistant will not listen or update cards.
+When the server starts, it creates the OpenAI Realtime peer if `OPENAI_API_KEY` is configured. The room still works without a key, but the assistant cannot update cards.
+
+When a Realtime session expires or its connection closes, the server reconnects the assistant without restarting the meeting. If the room is empty, the server waits for someone to join. The new session receives the current cards, notes and tags. Speech during reconnection is not replayed, so wait for **Kanban assistant is listening** before speaking. If the API rejects your credentials, correct them and restart the server.
 
 1. Open [http://localhost:3000](http://localhost:3000).
 2. Click **Join room**.

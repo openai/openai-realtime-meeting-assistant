@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -83,16 +85,23 @@ type kanbanBoardApp struct {
 	cards            []kanbanCard
 	nextCreatedIndex int
 	updatedAt        time.Time
-	handledCalls     map[string]struct{}
 
-	callsURL   string
-	model      string
-	pc         *webrtc.PeerConnection
-	events     *webrtc.DataChannel
-	inputTrack *webrtc.TrackLocalStaticSample
-	inputEnc   *opusEncoder
-	connected  bool
-	closeOnce  sync.Once
+	callsURL     string
+	cancel       context.CancelFunc
+	done         chan struct{}
+	voiceStatus  string
+	participants int
+	occupied     chan struct{}
+}
+
+// Media, tool call IDs and callbacks belong to one session. The board outlives it.
+type realtimeSession struct {
+	*kanbanBoardApp
+	model        string
+	handledCalls map[string]struct{}
+	events       *webrtc.DataChannel
+	inputTrack   *webrtc.TrackLocalStaticSample
+	inputEnc     *opusEncoder
 }
 
 var initialKanbanBoardCards = []kanbanCard{
@@ -139,20 +148,125 @@ func newKanbanBoardApp() *kanbanBoardApp {
 		callsURL:         realtimeCallsURL,
 		nextCreatedIndex: 1,
 		updatedAt:        time.Now().UTC(),
-		handledCalls:     map[string]struct{}{},
+		occupied:         make(chan struct{}),
+		voiceStatus:      "Kanban assistant is disabled",
 	}
 }
 
-func (app *kanbanBoardApp) JoinConferenceRoom() error {
+func (app *kanbanBoardApp) assistantStatus() string {
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	return app.voiceStatus
+}
+
+func (app *kanbanBoardApp) setAssistantStatus(status string) {
+	app.mu.Lock()
+	app.voiceStatus = status
+	app.mu.Unlock()
+	broadcastKanbanEvent("status", status)
+}
+
+// Close occupied on the first join and replace it on the last leave. This
+// lets an expired session sleep without missing a concurrent join.
+func (app *kanbanBoardApp) participantJoined() func() {
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	app.participants++
+	if app.participants == 1 {
+		close(app.occupied)
+	}
+	return func() {
+		app.mu.Lock()
+		defer app.mu.Unlock()
+		app.participants--
+		if app.participants == 0 {
+			app.occupied = make(chan struct{})
+		}
+	}
+}
+
+func (app *kanbanBoardApp) JoinConferenceRoom(mixer *audioMixer) error {
 	apiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
 	if apiKey == "" {
 		return fmt.Errorf("OPENAI_API_KEY is not configured")
 	}
 
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if app.cancel != nil {
+		return errors.New("realtime peer already started")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	app.voiceStatus = "Connecting Kanban assistant…"
+	app.cancel = cancel
+	app.done = make(chan struct{})
+	go func() {
+		defer close(app.done)
+		app.runRealtime(ctx, mixer, apiKey, realtimeModel())
+	}()
+	return nil
+}
+
+func (app *kanbanBoardApp) Close() {
+	app.mu.Lock()
+	cancel, done := app.cancel, app.done
+	app.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
+}
+
+// A single owner tears down each peer before creating its replacement.
+// Warm the first session on startup, but never renew an empty room in a loop.
+func (app *kanbanBoardApp) runRealtime(ctx context.Context, mixer *audioMixer, apiKey, model string) {
+	var backoff time.Duration
+	for ctx.Err() == nil {
+		started := time.Now()
+		err := app.runRealtimeSession(ctx, mixer, apiKey, model)
+		if ctx.Err() != nil {
+			return
+		}
+		log.Infof("Realtime session ended: %v", err)
+		var status realtimeHTTPError
+		if errors.As(err, &status) && status.permanent() {
+			log.Errorf("OpenAI Realtime unavailable: %v", err)
+			app.setAssistantStatus("OpenAI Realtime unavailable")
+			return
+		}
+		// Renew immediately after a healthy session. Back off on repeated
+		// setup failures or peers that close as soon as they connect.
+		if time.Since(started) >= time.Minute {
+			backoff = 0
+		} else {
+			backoff = min(max(time.Second, backoff*2), 30*time.Second)
+		}
+		app.setAssistantStatus("Reconnecting Kanban assistant…")
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		app.mu.Lock()
+		occupied := app.occupied
+		app.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-occupied:
+		}
+	}
+}
+
+func (app *kanbanBoardApp) runRealtimeSession(parent context.Context, mixer *audioMixer, apiKey, model string) error {
 	peerConnection, err := newPeerConnection()
 	if err != nil {
 		return fmt.Errorf("create Realtime peer connection: %w", err)
 	}
+
+	defer func() { _ = peerConnection.Close() }()
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
 
 	inputTrack, err := webrtc.NewTrackLocalStaticSample(
 		webrtc.RTPCodecCapability{
@@ -164,101 +278,86 @@ func (app *kanbanBoardApp) JoinConferenceRoom() error {
 		realtimeInputStreamID,
 	)
 	if err != nil {
-		_ = peerConnection.Close()
 		return fmt.Errorf("create Realtime mixed audio input track: %w", err)
 	}
 
 	inputEnc, err := newOpusEncoder(roomAudioSampleRate, roomAudioChannels)
 	if err != nil {
-		_ = peerConnection.Close()
 		return fmt.Errorf("create Realtime mixed audio encoder: %w", err)
 	}
 
 	inputSender, err := peerConnection.AddTrack(inputTrack)
 	if err != nil {
-		_ = peerConnection.Close()
 		return fmt.Errorf("attach Realtime mixed audio input track: %w", err)
 	}
 	go drainRTCP(inputSender)
 
 	events, err := peerConnection.CreateDataChannel(realtimeEventChannelLabel, nil)
 	if err != nil {
-		_ = peerConnection.Close()
 		return fmt.Errorf("create Realtime event data channel: %w", err)
 	}
 
-	model := realtimeModel()
-	app.mu.Lock()
-	app.model = model
-	app.pc = peerConnection
-	app.events = events
-	app.inputTrack = inputTrack
-	app.inputEnc = inputEnc
-	app.mu.Unlock()
-
+	session := &realtimeSession{
+		kanbanBoardApp: app,
+		model:          model,
+		events:         events,
+		inputTrack:     inputTrack,
+		inputEnc:       inputEnc,
+		handledCalls:   make(map[string]struct{}),
+	}
+	opened := make(chan struct{})
+	messages := make(chan []byte)
 	peerConnection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		log.Infof("OpenAI Realtime peer state changed: %s", state.String())
-		broadcastKanbanEvent("status", "OpenAI Realtime: "+state.String())
-	})
-	events.OnOpen(func() {
-		log.Infof("OpenAI Realtime event channel opened")
-		if err := app.SendEvent(app.sessionUpdateEvent()); err != nil {
-			log.Errorf("Failed to configure Realtime session: %v", err)
-			broadcastKanbanEvent("status", "OpenAI Realtime unavailable")
-			return
+		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+			cancel()
 		}
-		broadcastKanbanEvent("status", "Kanban assistant is listening")
 	})
+	events.OnClose(cancel)
+	events.OnOpen(func() { close(opened) })
 	events.OnMessage(func(message webrtc.DataChannelMessage) {
-		app.handleRealtimeEvent(message.Data)
-	})
-
-	go func() {
-		if err := app.connectRealtimePeer(apiKey, model); err != nil {
-			log.Errorf("Failed to connect OpenAI Realtime peer: %v", err)
-			broadcastKanbanEvent("status", "OpenAI Realtime unavailable")
-			_ = peerConnection.Close()
-			return
-		}
-		if roomMixer != nil {
-			roomMixer.setSink(realtimeMixedAudioSinkKey, app)
-		}
-	}()
-
-	return nil
-}
-
-func (app *kanbanBoardApp) Close() error {
-	var closeErr error
-	app.closeOnce.Do(func() {
-		if roomMixer != nil {
-			roomMixer.removeSink(realtimeMixedAudioSinkKey)
-		}
-
-		app.mu.Lock()
-		peerConnection := app.pc
-		app.mu.Unlock()
-		if peerConnection != nil {
-			closeErr = peerConnection.Close()
+		select {
+		case messages <- message.Data:
+		case <-ctx.Done():
 		}
 	})
 
-	return closeErr
+	setup, stop := context.WithTimeout(ctx, 30*time.Second)
+	defer stop()
+	if err := app.connectRealtimePeer(setup, peerConnection, apiKey, model); err != nil {
+		return err
+	}
+	select {
+	case <-setup.Done():
+		return setup.Err()
+	case <-opened:
+		stop()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	log.Infof("OpenAI Realtime event channel opened")
+	if err := session.SendEvent(session.sessionUpdateEvent()); err != nil {
+		return fmt.Errorf("configure Realtime session: %w", err)
+	}
+	mixer.setSink(realtimeMixedAudioSinkKey, session)
+	defer mixer.removeSink(realtimeMixedAudioSinkKey)
+	app.setAssistantStatus("Kanban assistant is listening")
+
+	// Process tool calls in order, never from an old peer's callbacks.
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case raw := <-messages:
+			if err := session.handleRealtimeEvent(raw); err != nil {
+				return err
+			}
+		}
+	}
 }
 
-func (app *kanbanBoardApp) connectRealtimePeer(apiKey string, model string) error {
-	app.mu.Lock()
-	if app.connected {
-		app.mu.Unlock()
-		return nil
-	}
-	peerConnection := app.pc
-	app.mu.Unlock()
-
-	if peerConnection == nil {
-		return fmt.Errorf("the Realtime peer connection is unavailable")
-	}
-
+func (app *kanbanBoardApp) connectRealtimePeer(ctx context.Context, peerConnection *webrtc.PeerConnection, apiKey, model string) error {
 	offer, err := peerConnection.CreateOffer(nil)
 	if err != nil {
 		return fmt.Errorf("create Realtime offer: %w", err)
@@ -268,14 +367,18 @@ func (app *kanbanBoardApp) connectRealtimePeer(apiKey string, model string) erro
 	if err := peerConnection.SetLocalDescription(offer); err != nil {
 		return fmt.Errorf("set Realtime local description: %w", err)
 	}
-	<-gatherComplete
+	select {
+	case <-gatherComplete:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 
 	localDescription := peerConnection.LocalDescription()
 	if localDescription == nil || strings.TrimSpace(localDescription.SDP) == "" {
 		return fmt.Errorf("the Realtime peer connection did not produce a local description")
 	}
 
-	answerSDP, err := app.createRealtimeCall(apiKey, model, localDescription.SDP)
+	answerSDP, err := app.createRealtimeCall(ctx, apiKey, model, localDescription.SDP)
 	if err != nil {
 		return err
 	}
@@ -287,14 +390,10 @@ func (app *kanbanBoardApp) connectRealtimePeer(apiKey string, model string) erro
 		return fmt.Errorf("set Realtime remote description: %w", err)
 	}
 
-	app.mu.Lock()
-	app.connected = true
-	app.mu.Unlock()
-
 	return nil
 }
 
-func (app *kanbanBoardApp) WriteMixedPCM(roomPCM []int16) error {
+func (session *realtimeSession) WriteMixedPCM(roomPCM []int16) error {
 	if len(roomPCM) == 0 {
 		return nil
 	}
@@ -302,24 +401,15 @@ func (app *kanbanBoardApp) WriteMixedPCM(roomPCM []int16) error {
 		return fmt.Errorf("mixed PCM length %d must be a multiple of %d samples", len(roomPCM), roomAudioMixFrameSize)
 	}
 
-	app.mu.Lock()
-	inputTrack := app.inputTrack
-	inputEnc := app.inputEnc
-	app.mu.Unlock()
-
-	if inputTrack == nil || inputEnc == nil {
-		return fmt.Errorf("the Realtime mixed audio input is unavailable")
-	}
-
 	for offset := 0; offset < len(roomPCM); offset += roomAudioMixFrameSize {
 		frame := roomPCM[offset : offset+roomAudioMixFrameSize]
 
-		opusFrame, err := inputEnc.Encode(frame)
+		opusFrame, err := session.inputEnc.Encode(frame)
 		if err != nil {
 			return fmt.Errorf("encode mixed room audio: %w", err)
 		}
 
-		if err := inputTrack.WriteSample(media.Sample{
+		if err := session.inputTrack.WriteSample(media.Sample{
 			Data:     opusFrame,
 			Duration: roomAudioMixInterval,
 		}); err != nil {
@@ -339,13 +429,23 @@ func drainRTCP(sender *webrtc.RTPSender) {
 	}
 }
 
-func (app *kanbanBoardApp) createRealtimeCall(apiKey string, model string, offerSDP string) (string, error) {
+type realtimeHTTPError int
+
+func (status realtimeHTTPError) Error() string {
+	return fmt.Sprintf("create Realtime session: status=%d", status)
+}
+
+func (status realtimeHTTPError) permanent() bool {
+	return status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
+}
+
+func (app *kanbanBoardApp) createRealtimeCall(ctx context.Context, apiKey string, model string, offerSDP string) (string, error) {
 	contentType, body, err := buildRealtimeCallRequest(offerSDP, app.sessionConfig(model))
 	if err != nil {
 		return "", err
 	}
 
-	request, err := http.NewRequest(http.MethodPost, app.callsURL, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, app.callsURL, bytes.NewReader(body))
 	if err != nil {
 		return "", fmt.Errorf("create Realtime request: %w", err)
 	}
@@ -363,7 +463,7 @@ func (app *kanbanBoardApp) createRealtimeCall(apiKey string, model string, offer
 		return "", fmt.Errorf("read Realtime answer: %w", err)
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("create Realtime session: status=%d", response.StatusCode)
+		return "", realtimeHTTPError(response.StatusCode)
 	}
 
 	return string(answerSDP), nil
@@ -390,20 +490,17 @@ func buildRealtimeCallRequest(offerSDP string, session map[string]any) (string, 
 	return writer.FormDataContentType(), body.Bytes(), nil
 }
 
-func (app *kanbanBoardApp) SendEvent(payload any) error {
+func (session *realtimeSession) SendEvent(payload any) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal Realtime event: %w", err)
 	}
 
-	app.mu.Lock()
-	events := app.events
-	app.mu.Unlock()
-	if events == nil || events.ReadyState() != webrtc.DataChannelStateOpen {
+	if session.events.ReadyState() != webrtc.DataChannelStateOpen {
 		return fmt.Errorf("the Realtime event channel is unavailable")
 	}
 
-	return events.SendText(string(raw))
+	return session.events.SendText(string(raw))
 }
 
 func (app *kanbanBoardApp) sessionConfig(model string) map[string]any {
@@ -444,10 +541,10 @@ func (app *kanbanBoardApp) sessionConfig(model string) map[string]any {
 	return session
 }
 
-func (app *kanbanBoardApp) sessionUpdateEvent() map[string]any {
+func (session *realtimeSession) sessionUpdateEvent() map[string]any {
 	return map[string]any{
 		"type":    "session.update",
-		"session": app.sessionConfig(app.model),
+		"session": session.sessionConfig(session.model),
 	}
 }
 
@@ -602,30 +699,33 @@ func (app *kanbanBoardApp) kanbanTools() []map[string]any {
 	}
 }
 
-func (app *kanbanBoardApp) handleRealtimeEvent(raw []byte) {
+func (session *realtimeSession) handleRealtimeEvent(raw []byte) error {
 	var event kanbanRealtimeEvent
 	if err := json.Unmarshal(raw, &event); err != nil {
 		log.Errorf("Failed to parse OpenAI Realtime event: %v", err)
-		return
+		return nil
 	}
 
 	switch event.Type {
 	case "error":
 		if event.Error != nil {
+			if event.Error.Code == "session_expired" {
+				return errors.New("realtime session expired")
+			}
 			log.Errorf("OpenAI Realtime error code=%s", event.Error.Code)
 			broadcastKanbanEvent("status", "OpenAI Realtime reported an error")
 		}
 	case "response.output_item.done":
 		if event.Item != nil && event.Item.Type == "function_call" {
-			app.handleToolCall(*event.Item)
+			session.handleToolCall(*event.Item)
 		}
 	case "response.function_call_arguments.done":
 		// Older events may omit the name. Let output_item.done or
 		// response.done supply the complete call before deduplicating it.
 		if strings.TrimSpace(event.Name) == "" {
-			return
+			return nil
 		}
-		app.handleToolCall(kanbanRealtimeOutputItem{
+		session.handleToolCall(kanbanRealtimeOutputItem{
 			Type:      "function_call",
 			Name:      event.Name,
 			Arguments: event.Arguments,
@@ -633,31 +733,29 @@ func (app *kanbanBoardApp) handleRealtimeEvent(raw []byte) {
 		})
 	case "response.done":
 		if event.Response == nil {
-			return
+			return nil
 		}
 		for _, outputItem := range event.Response.Output {
 			if outputItem.Type == "function_call" {
-				app.handleToolCall(outputItem)
+				session.handleToolCall(outputItem)
 			}
 		}
 	}
+	return nil
 }
 
-func (app *kanbanBoardApp) handleToolCall(outputItem kanbanRealtimeOutputItem) {
+func (session *realtimeSession) handleToolCall(outputItem kanbanRealtimeOutputItem) {
 	if strings.TrimSpace(outputItem.CallID) == "" {
 		log.Errorf("Ignoring Kanban tool call %q without call_id", outputItem.Name)
 		return
 	}
 
-	app.mu.Lock()
-	if _, ok := app.handledCalls[outputItem.CallID]; ok {
-		app.mu.Unlock()
+	if _, ok := session.handledCalls[outputItem.CallID]; ok {
 		return
 	}
-	app.handledCalls[outputItem.CallID] = struct{}{}
-	app.mu.Unlock()
+	session.handledCalls[outputItem.CallID] = struct{}{}
 
-	result, changed, err := app.applyToolCall(outputItem)
+	result, changed, err := session.applyToolCall(outputItem)
 	if err != nil {
 		result = map[string]any{
 			"ok":    false,
@@ -665,7 +763,7 @@ func (app *kanbanBoardApp) handleToolCall(outputItem kanbanRealtimeOutputItem) {
 		}
 	}
 
-	if err := app.SendEvent(map[string]any{
+	if err := session.SendEvent(map[string]any{
 		"type": "conversation.item.create",
 		"item": map[string]any{
 			"type":    "function_call_output",
@@ -680,8 +778,8 @@ func (app *kanbanBoardApp) handleToolCall(outputItem kanbanRealtimeOutputItem) {
 		return
 	}
 
-	broadcastKanbanEvent("board", app.snapshotState())
-	if err := app.SendEvent(app.sessionUpdateEvent()); err != nil {
+	broadcastKanbanEvent("board", session.snapshotState())
+	if err := session.SendEvent(session.sessionUpdateEvent()); err != nil {
 		log.Errorf("Failed to refresh Kanban Realtime session: %v", err)
 	}
 }
