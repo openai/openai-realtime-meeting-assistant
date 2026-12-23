@@ -717,6 +717,7 @@
       let localStream
       let hasBoardSnapshot = false
       let commentPreviewTimer
+      let openCardDetail
       const remoteElements = new Map()
       const cardSnapshots = new Map()
 
@@ -823,6 +824,7 @@
             {
               const changes = cardChanges(cards)
               renderBoard(changes)
+              refreshCardOverlays()
               changes.messages.forEach(showToast)
               changes.commentPreviews.forEach(showCommentPreview)
             }
@@ -1047,7 +1049,6 @@
         panel.className = 'card-detail'
         panel.setAttribute('role', 'dialog')
         panel.setAttribute('aria-modal', 'true')
-        panel.setAttribute('aria-label', `Card details for ${card.title || 'untitled card'}`)
 
         const header = document.createElement('header')
         header.className = 'card-detail-header'
@@ -1055,7 +1056,6 @@
         const titleGroup = document.createElement('div')
         titleGroup.className = 'card-detail-title'
         const title = document.createElement('strong')
-        title.textContent = card.title || 'Untitled card'
         const ownerText = document.createElement('span')
         ownerText.className = 'card-detail-owner'
         ownerText.textContent = `Owner: ${owner.name}`
@@ -1072,19 +1072,48 @@
 
         const details = document.createElement('div')
         details.className = 'comment-preview-details'
-        details.appendChild(renderPreviewDetail('Status', card.status || 'Unassigned'))
-        details.appendChild(renderPreviewDetail('Card ID', card.id || 'No card id'))
-        details.appendChild(renderPreviewDetail('Owner', owner.name))
-        details.appendChild(renderPreviewDetail('Tags', card.tags?.length > 0 ? renderTagList(card) : 'No tags'))
-        details.appendChild(renderPreviewDetail('Notes', card.notes || 'No notes yet.'))
 
+        openCardDetail = { id: card.id, panel, title, details }
+        updateCardDetail(card)
         panel.append(header, details)
         cardDetailRegion.replaceChildren(panel)
         cardDetailRegion.classList.add('visible')
         closeButton.focus()
       }
 
+      function refreshCardOverlays() {
+        const preview = commentPreviewRegion.firstElementChild
+        if (preview && !cardSnapshots.get(preview.dataset.cardId)?.notes) {
+          window.clearTimeout(commentPreviewTimer)
+          preview.remove()
+        }
+
+        if (openCardDetail) {
+          const card = cardSnapshots.get(openCardDetail.id)
+          if (card) {
+            updateCardDetail(card)
+          } else {
+            closeCardDetail()
+          }
+        }
+      }
+
+      function updateCardDetail(card) {
+        // Keep the dialog and its focused close button in place as the board changes.
+        const { panel, title, details } = openCardDetail
+        panel.setAttribute('aria-label', `Card details for ${card.title || 'untitled card'}`)
+        title.textContent = card.title || 'Untitled card'
+        details.replaceChildren(
+          renderPreviewDetail('Status', card.status || 'Unassigned'),
+          renderPreviewDetail('Card ID', card.id || 'No card id'),
+          renderPreviewDetail('Owner', cardOwner(card).name),
+          renderPreviewDetail('Tags', card.tags?.length ? renderTagList(card) : 'No tags'),
+          renderPreviewDetail('Notes', card.notes || 'No notes yet.')
+        )
+      }
+
       function closeCardDetail() {
+        openCardDetail = undefined
         cardDetailRegion.classList.remove('visible')
         cardDetailRegion.replaceChildren()
       }
@@ -1233,6 +1262,7 @@
 
         const panel = document.createElement('article')
         panel.className = 'comment-preview'
+        panel.dataset.cardId = preview.card.id
         panel.setAttribute('aria-label', `Card details for ${preview.card.title}`)
 
         const meta = document.createElement('span')

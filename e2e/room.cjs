@@ -43,6 +43,36 @@ async function startServer(t) {
   throw new Error('Meeting server did not start')
 }
 
+test('open details follow the selected card when its notes change', async t => {
+  const url = await startServer(t)
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  await page.goto(url)
+
+  const showBoard = cards => page.evaluate(cards => handleKanbanMessage({ event: 'board', data: { cards } }), cards)
+  const ticket = { id: 'one', title: 'Review', status: 'Backlog', notes: 'Original' }
+  const other = { id: 'two', title: 'Other', status: 'Done', notes: 'Unrelated' }
+  await showBoard([ticket, other])
+  await page.getByRole('button', { name: 'Open card details for Review' }).click()
+  const dialog = page.getByRole('dialog')
+  assert.match(await dialog.textContent(), /Original/)
+
+  await showBoard([other, { ...ticket, notes: 'New detail' }])
+  assert.match(await dialog.textContent(), /New detail/)
+  assert.match(await page.locator('#commentPreviewRegion').textContent(), /New detail/)
+
+  await showBoard([other, { ...ticket, title: 'Renamed', notes: '' }])
+  assert.match(await dialog.textContent(), /No notes yet\./)
+  assert.doesNotMatch(await dialog.textContent(), /New detail|Unrelated/)
+  assert.equal(await dialog.getAttribute('aria-label'), 'Card details for Renamed')
+  assert.equal(await page.locator('#commentPreviewRegion').textContent(), '')
+  assert.ok(await dialog.getByRole('button').evaluate(button => button === document.activeElement))
+
+  await showBoard([other])
+  assert.equal(await dialog.count(), 0)
+})
+
 async function joinRoom(page) {
   await page.click('#join')
   await page.waitForFunction(() => document.querySelectorAll('.card').length === 5)
