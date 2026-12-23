@@ -112,6 +112,7 @@ The assistant is configured as a voice-operated Kanban board operator. It can:
 - Move existing tickets between **Backlog**, **In Progress**, **Blocked**, and **Done**.
 - Add tags without replacing existing tags.
 - Update ticket titles or notes when follow-up context arrives.
+- Clear notes while keeping the ticket. Try saying "Clear the notes on the ICE restart handling ticket."
 - Delete tickets by request.
 - Ignore filler, handoffs, or wrap-up phrases when no board operation is needed.
 

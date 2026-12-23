@@ -481,6 +481,7 @@ func (app *kanbanBoardApp) sessionInstructions() string {
 		"If a user asks to block, mark blocked, or note a dependency for a ticket, move it to Blocked and preserve the blocker details in notes.",
 		"If a user asks to ship, finish, complete, close, or mark done, move it to Done.",
 		"If a user asks to park, punt, defer, or move something back, move it to Backlog.",
+		"Only when the user explicitly asks to clear a ticket's notes, call update_ticket with an empty notes string. Keep the ticket itself.",
 		"If a user asks to add a tag, call add_tags; do not replace existing tags.",
 		"If one transcript contains multiple status updates, call one tool for each board operation.",
 		"If the user asks for an operation or gives an implicit status update, call the relevant tool. Prefer tools over text replies.",
@@ -566,7 +567,7 @@ func (app *kanbanBoardApp) kanbanTools() []map[string]any {
 				"properties": map[string]any{
 					"card_id": map[string]any{"type": "string", "description": "Existing board card id."},
 					"title":   map[string]any{"type": "string", "description": "Replacement title, when the existing title should be made clearer."},
-					"notes":   map[string]any{"type": "string", "description": "Full replacement notes. Preserve useful existing notes while adding the new context."},
+					"notes":   map[string]any{"type": "string", "description": "Omit to keep existing notes. Send an empty string only to clear all notes on explicit request. Otherwise send the full replacement, preserving useful context."},
 				},
 				"required":             []string{"card_id"},
 				"additionalProperties": false,
@@ -826,19 +827,25 @@ func (app *kanbanBoardApp) updateTicket(args map[string]any) (map[string]any, bo
 	if !ok {
 		return nil, false, fmt.Errorf("unknown card_id: %s", cardID)
 	}
-	if title != "" {
-		card.Title = title
+	if title == "" {
+		title = card.Title
 	}
-	if notes != "" {
-		card.Notes = notes
+	// asString also returns "" for omitted, non-string and whitespace-only values.
+	// Only a literal empty string requests clearing the notes.
+	if notes == "" && args["notes"] != "" {
+		notes = card.Notes
 	}
-	app.touchLocked()
+	changed := title != card.Title || notes != card.Notes
+	if changed {
+		card.Title, card.Notes = title, notes
+		app.touchLocked()
+	}
 
 	return map[string]any{
 		"ok":      true,
-		"updated": true,
+		"updated": changed,
 		"card_id": cardID,
-	}, true, nil
+	}, changed, nil
 }
 
 func (app *kanbanBoardApp) deleteTicket(args map[string]any) (map[string]any, bool, error) {

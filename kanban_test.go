@@ -56,6 +56,48 @@ func TestBoardOperations(t *testing.T) {
 	}
 }
 
+func TestUpdateTicketFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, args, title, notes string
+	}{
+		{"clear", `{"card_id":"a","notes":""}`, "Original", ""},
+		{"clear and rename", `{"card_id":"a","title":" New ","notes":""}`, "New", ""},
+		{"rename only", `{"card_id":"a","title":"New"}`, "New", "Keep"},
+		{"replace", `{"card_id":"a","notes":" Plan\nnext steps "}`, "Original", "Plan\nnext steps"},
+		{"blank title", `{"card_id":"a","title":"","notes":"New"}`, "Original", "New"},
+		{"no fields", `{"card_id":"a"}`, "Original", "Keep"},
+		{"whitespace", `{"card_id":"a","notes":" \n\t\u2003"}`, "Original", "Keep"},
+		{"null", `{"card_id":"a","notes":null}`, "Original", "Keep"},
+		{"number", `{"card_id":"a","notes":0}`, "Original", "Keep"},
+		{"array", `{"card_id":"a","notes":[]}`, "Original", "Keep"},
+		{"object", `{"card_id":"a","notes":{}}`, "Original", "Keep"},
+		{"unchanged", `{"card_id":"a","title":"Original","notes":" Keep "}`, "Original", "Keep"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := &kanbanBoardApp{cards: []kanbanCard{
+				{ID: "a", Title: "Original", Notes: "Keep", Status: kanbanStatusBacklog},
+				{ID: "b", Title: "Other", Notes: "Unrelated"},
+			}}
+			want := app.snapshotState()
+			want.Cards[0].Title, want.Cards[0].Notes = tc.title, tc.notes
+			wantChange := tc.title != "Original" || tc.notes != "Keep"
+			call := kanbanRealtimeOutputItem{Name: "update_ticket", Arguments: tc.args}
+			result, changed, err := app.applyToolCall(call)
+			if err != nil || result["ok"] != true || result["updated"] != wantChange || changed != wantChange {
+				t.Fatalf("unexpected update result %v, changed=%v, err=%v", result, changed, err)
+			}
+			got := app.snapshotState()
+			if !reflect.DeepEqual(got.Cards, want.Cards) || (got.UpdatedAt != want.UpdatedAt) != wantChange {
+				t.Fatalf("unexpected board %+v", got)
+			}
+			// Repeating the same edit must not trigger a second board broadcast.
+			if _, changed, err := app.applyToolCall(call); err != nil || changed || app.snapshotState().UpdatedAt != got.UpdatedAt {
+				t.Fatalf("repeated edit changed the board, err=%v", err)
+			}
+		})
+	}
+}
+
 func TestRealtimeCallRedactsResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "confidential upstream detail", http.StatusUnauthorized)
@@ -169,6 +211,26 @@ func TestRealtimeSession(t *testing.T) {
 	}
 	if len(app.snapshotState().Cards) != len(initialKanbanBoardCards)+1 {
 		t.Fatal("call was not applied exactly once")
+	}
+
+	// Clearing a seeded ticket must remove the old notes from the next model context.
+	card := initialKanbanBoardCards[0]
+	clearNotes := mustMarshalJSON(kanbanRealtimeEvent{
+		Type: "response.output_item.done",
+		Item: &kanbanRealtimeOutputItem{
+			Type: "function_call", CallID: "clear", Name: "update_ticket",
+			Arguments: mustMarshalJSON(map[string]string{"card_id": card.ID, "notes": ""}),
+		},
+	})
+	if err := channel.SendText(clearNotes); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(read("conversation.item.create"), "clear") {
+		t.Fatal("missing result for the clear request")
+	}
+	instructions := read("session.update")
+	if strings.Contains(instructions, card.Notes) || !strings.Contains(instructions, card.Title) {
+		t.Fatal("expected refreshed instructions to retain the card without its old notes")
 	}
 }
 
