@@ -736,15 +736,41 @@
 
       renderBoard()
 
+      async function createRoomPeer() {
+        // Fetch on each join so a deployment can issue short-lived TURN credentials.
+        const response = await fetch('/ice-servers', {
+          mode: 'same-origin',
+          redirect: 'error',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(5000)
+        })
+        if (!response.ok) {
+          throw new Error('ICE server request failed')
+        }
+        const iceServers = await response.json()
+        if (!Array.isArray(iceServers)) {
+          throw new Error('Invalid meeting network settings.')
+        }
+        return new RTCPeerConnection({ iceServers })
+      }
+
       async function joinRoom() {
         joinButton.disabled = true
-        setStatus('Requesting camera and microphone')
+        setStatus('Loading network settings')
 
         try {
+          pc = await createRoomPeer()
+        } catch {
+          setLog('Could not load the meeting network settings. Please try again.')
+          leaveRoom()
+          return
+        }
+
+        try {
+          setStatus('Requesting camera and microphone')
           localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true })
           localVideo.srcObject = localStream
 
-          pc = new RTCPeerConnection()
           pc.ontrack = addRemoteTrack
           pc.onicecandidate = event => {
             if (!event.candidate || ws?.readyState !== WebSocket.OPEN) {
