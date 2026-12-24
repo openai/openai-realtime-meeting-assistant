@@ -20,7 +20,7 @@ import (
 
 const (
 	realtimeCallsURL          = "https://api.openai.com/v1/realtime/calls"
-	defaultRealtimeModel      = "gpt-realtime-2"
+	defaultRealtimeModel      = "gpt-realtime-2.1"
 	defaultReasoningEffort    = "low"
 	realtimeEventChannelLabel = "oai-events"
 	realtimeInputTrackID      = "kanban-realtime:mixed-audio"
@@ -58,12 +58,11 @@ type kanbanBoardState struct {
 }
 
 type kanbanRealtimeEvent struct {
-	Type       string `json:"type,omitempty"`
-	Transcript string `json:"transcript,omitempty"`
-	Name       string `json:"name,omitempty"`
-	Arguments  string `json:"arguments,omitempty"`
-	CallID     string `json:"call_id,omitempty"`
-	Error      *struct {
+	Type      string `json:"type,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+	Error     *struct {
 		Code    string `json:"code,omitempty"`
 		Message string `json:"message,omitempty"`
 	} `json:"error,omitempty"`
@@ -97,7 +96,6 @@ type kanbanBoardApp struct {
 // Media, tool call IDs and callbacks belong to one session. The board outlives it.
 type realtimeSession struct {
 	*kanbanBoardApp
-	model        string
 	handledCalls map[string]struct{}
 	events       *webrtc.DataChannel
 	inputTrack   *webrtc.TrackLocalStaticSample
@@ -299,7 +297,6 @@ func (app *kanbanBoardApp) runRealtimeSession(parent context.Context, mixer *aud
 
 	session := &realtimeSession{
 		kanbanBoardApp: app,
-		model:          model,
 		events:         events,
 		inputTrack:     inputTrack,
 		inputEnc:       inputEnc,
@@ -337,9 +334,6 @@ func (app *kanbanBoardApp) runRealtimeSession(parent context.Context, mixer *aud
 		return ctx.Err()
 	}
 	log.Infof("OpenAI Realtime event channel opened")
-	if err := session.SendEvent(session.sessionUpdateEvent()); err != nil {
-		return fmt.Errorf("configure Realtime session: %w", err)
-	}
 	mixer.setSink(realtimeMixedAudioSinkKey, session)
 	defer mixer.removeSink(realtimeMixedAudioSinkKey)
 	app.setAssistantStatus("Kanban assistant is listening")
@@ -513,10 +507,6 @@ func (app *kanbanBoardApp) sessionConfig(model string) map[string]any {
 				"noise_reduction": map[string]any{
 					"type": "near_field",
 				},
-				"transcription": map[string]any{
-					"model":    "gpt-4o-mini-transcribe",
-					"language": "en",
-				},
 				"turn_detection": map[string]any{
 					"type":                "server_vad",
 					"threshold":           0.5,
@@ -543,8 +533,13 @@ func (app *kanbanBoardApp) sessionConfig(model string) map[string]any {
 
 func (session *realtimeSession) sessionUpdateEvent() map[string]any {
 	return map[string]any{
-		"type":    "session.update",
-		"session": session.sessionConfig(session.model),
+		"type": "session.update",
+		// The call already configured the model, audio and tools. Only the
+		// instructions change when the board changes.
+		"session": map[string]any{
+			"type":         "realtime",
+			"instructions": session.sessionInstructions(),
+		},
 	}
 }
 
@@ -558,7 +553,7 @@ func realtimeModel() string {
 
 func usesAdvancedCommandProfile(model string) bool {
 	normalizedModel := strings.ToLower(strings.TrimSpace(model))
-	return normalizedModel == "gpt-realtime-2"
+	return normalizedModel == defaultRealtimeModel || normalizedModel == "gpt-realtime-2"
 }
 
 func (app *kanbanBoardApp) sessionInstructions() string {
@@ -573,14 +568,14 @@ func (app *kanbanBoardApp) sessionInstructions() string {
 		"If a user says they started, began, picked up, or are working on something, move an existing related ticket to In Progress if one exists; otherwise create a concise In Progress ticket.",
 		"If a user says they are blocked, waiting on something, dependent on another team, or that work might slip, move or create the related ticket in Blocked and add blocked, dependency, or risk tags as appropriate.",
 		"Track meeting context across turns. If a follow-up sentence adds dependency, blocker, or schedule-risk context for the most recently discussed related card, update or move that existing ticket instead of creating a duplicate.",
-		"If a transcript includes a speaker label such as Sean:, do not include the label in the title; use it only as context for notes or tags when useful.",
+		"If a speaker gives their name, keep it out of the title and use it only as context for notes or tags when useful.",
 		"If a user asks to start, work on, pick up, or begin a ticket, move it to In Progress.",
 		"If a user asks to block, mark blocked, or note a dependency for a ticket, move it to Blocked and preserve the blocker details in notes.",
 		"If a user asks to ship, finish, complete, close, or mark done, move it to Done.",
 		"If a user asks to park, punt, defer, or move something back, move it to Backlog.",
 		"Only when the user explicitly asks to clear a ticket's notes, call update_ticket with an empty notes string. Keep the ticket itself.",
 		"If a user asks to add a tag, call add_tags; do not replace existing tags.",
-		"If one transcript contains multiple status updates, call one tool for each board operation.",
+		"If one turn contains multiple status updates, call one tool for each board operation.",
 		"If the user asks for an operation or gives an implicit status update, call the relevant tool. Prefer tools over text replies.",
 		"If the user is only wrapping up, handing off, giving filler, or saying something like That's it from me, call do_nothing with a short reason.",
 		"If the user is not asking for a board operation and is not giving a concrete status update, call do_nothing with a short reason.",

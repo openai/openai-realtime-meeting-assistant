@@ -100,6 +100,35 @@ func TestUpdateTicketFields(t *testing.T) {
 	}
 }
 
+func TestRealtimeModelConfig(t *testing.T) {
+	app := newKanbanBoardApp()
+	for _, tc := range []struct {
+		override, model string
+		reasoning       bool
+	}{
+		{"", "gpt-realtime-2.1", true},
+		{"  ", "gpt-realtime-2.1", true},
+		{"  gpt-realtime-2  ", "gpt-realtime-2", true},
+		{"gpt-realtime-1.5", "gpt-realtime-1.5", false},
+	} {
+		t.Run("override="+tc.override, func(t *testing.T) {
+			t.Setenv("OPENAI_REALTIME_MODEL", tc.override)
+			config := app.sessionConfig(realtimeModel())
+			if config["model"] != tc.model {
+				t.Fatalf("got model %v, want %s", config["model"], tc.model)
+			}
+			reasoning, ok := config["reasoning"].(map[string]any)
+			if ok != tc.reasoning || ok && reasoning["effort"] != "low" {
+				t.Fatalf("unexpected reasoning config %v", reasoning)
+			}
+			input := config["audio"].(map[string]any)["input"].(map[string]any)
+			if input["transcription"] != nil || input["turn_detection"].(map[string]any)["type"] != "server_vad" {
+				t.Fatalf("unexpected input config %v", input)
+			}
+		})
+	}
+}
+
 func TestRealtimeCallRedactsResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "confidential upstream detail", http.StatusUnauthorized)
@@ -117,7 +146,7 @@ func TestRealtimeCallRedactsResponse(t *testing.T) {
 // call, SDP exchange, data channel, tool result and refreshed session context.
 func TestRealtimeSession(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "local-test")
-	t.Setenv("OPENAI_REALTIME_MODEL", defaultRealtimeModel)
+	t.Setenv("OPENAI_REALTIME_MODEL", "")
 	t.Setenv("PION_NAT1TO1_IP", "")
 	audio := make(chan bool, 1)
 	events := make(chan string, 8)
@@ -161,7 +190,7 @@ func TestRealtimeSession(t *testing.T) {
 		})
 		remote.OnDataChannel(func(dc *webrtc.DataChannel) {
 			dc.OnMessage(func(msg webrtc.DataChannelMessage) { events <- string(msg.Data) })
-			channels <- dc
+			dc.OnOpen(func() { channels <- dc })
 		})
 		answer, err := answerRealtimeOffer(remote, r.FormValue("sdp"))
 		if err != nil {
@@ -194,7 +223,16 @@ func TestRealtimeSession(t *testing.T) {
 			return ""
 		}
 	}
-	read("session.update")
+	nextChannel := func() *webrtc.DataChannel {
+		t.Helper()
+		select {
+		case channel := <-channels:
+			return channel
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for the Realtime channel")
+			return nil
+		}
+	}
 	checkAudio := func() {
 		t.Helper()
 		mixer.submit("test", make([]int16, roomAudioMixFrameSize*3))
@@ -207,8 +245,8 @@ func TestRealtimeSession(t *testing.T) {
 			t.Fatal("did not receive audio")
 		}
 	}
+	channel := nextChannel()
 	checkAudio()
-	channel := <-channels
 	if channel.Label() != realtimeEventChannelLabel {
 		t.Fatal("unexpected channel")
 	}
@@ -226,8 +264,9 @@ func TestRealtimeSession(t *testing.T) {
 	if !strings.Contains(output, "Deploy staging") || !strings.Contains(output, "call1") {
 		t.Fatal("missing function result")
 	}
-	if !strings.Contains(read("session.update"), "Deploy staging") {
-		t.Fatal("current board missing from refreshed instructions")
+	update := read("session.update")
+	if !strings.Contains(update, "Deploy staging") || strings.Contains(update, `"model"`) || strings.Contains(update, `"tools"`) {
+		t.Fatal("expected only updated instructions with the current board")
 	}
 	// Wait for the next ordered call so the duplicate had to be processed.
 	if !strings.Contains(read("conversation.item.create"), "call2") {
@@ -266,10 +305,10 @@ func TestRealtimeSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = channel.SendText(`{"type":"response.function_call_arguments.done","call_id":"late","name":"delete_ticket","arguments":"{\"card_id\":\"card-001\"}"}`)
-	if !strings.Contains(read("session.update"), "Deploy staging") || !reflect.DeepEqual(before, app.snapshotState()) {
+	replacement := nextChannel()
+	if !reflect.DeepEqual(before, app.snapshotState()) {
 		t.Fatal("renewal lost or changed the board")
 	}
-	replacement := <-channels
 	if replacement == channel || attempts.Load() != 3 {
 		t.Fatal("expected a single successful replacement after one retry")
 	}
