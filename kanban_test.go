@@ -58,6 +58,41 @@ func TestBoardOperations(t *testing.T) {
 	}
 }
 
+func TestUnchangedBoardCommands(t *testing.T) {
+	for _, tc := range []struct {
+		name, field, args string
+	}{
+		{"move_ticket", "moved", `{"card_id":"a","status":" Done "}`},
+		{"add_tags", "tags_added", `{"card_id":"a","tags":[" go ","go"]}`},
+		{"add_tags", "tags_added", `{"card_id":"a","tags":[" "]}`},
+	} {
+		app := &kanbanBoardApp{cards: []kanbanCard{
+			{ID: "a", Status: kanbanStatusDone, Tags: []string{"go"}},
+		}}
+		before := app.snapshotState()
+		result, changed, err := app.applyToolCall(kanbanRealtimeOutputItem{Name: tc.name, Arguments: tc.args})
+		if err != nil || result["ok"] != true || result[tc.field] != false || changed {
+			t.Errorf("%s %s: result=%v, changed=%v, err=%v", tc.name, tc.args, result, changed, err)
+		}
+		if !reflect.DeepEqual(before, app.snapshotState()) {
+			t.Errorf("%s %s changed the board or timestamp", tc.name, tc.args)
+		}
+	}
+}
+
+func TestAddTagsReportsOnlyNewTags(t *testing.T) {
+	app := &kanbanBoardApp{cards: []kanbanCard{{ID: "a", Tags: []string{"go"}}}}
+	call := kanbanRealtimeOutputItem{Name: "add_tags", Arguments: `{"card_id":"a","tags":["go"," api ","api","ui"]}`}
+	result, changed, err := app.applyToolCall(call)
+	if err != nil || !changed || result["tags_added"] != true || !reflect.DeepEqual(result["tags"], []string{"api", "ui"}) {
+		t.Fatalf("unexpected tags result %v, changed=%v, err=%v", result, changed, err)
+	}
+	got := app.snapshotState()
+	if got.UpdatedAt == "" || !slices.Equal(got.Cards[0].Tags, []string{"go", "api", "ui"}) {
+		t.Fatalf("unexpected board %+v", got)
+	}
+}
+
 func TestUpdateTicketFields(t *testing.T) {
 	for _, tc := range []struct {
 		name, args, title, notes string
@@ -323,6 +358,18 @@ func TestRealtimeSession(t *testing.T) {
 	got := app.snapshotState().Cards
 	if len(got) != len(before.Cards) || got[len(got)-1].Status != kanbanStatusDone {
 		t.Fatal("new session could not move the existing card")
+	}
+	// A new call ID needs a reply, but repeating the move needs no session update.
+	if err := replacement.SendText(strings.Replace(move, "call1", "repeat", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := replacement.SendText(`{"type":"response.function_call_arguments.done","call_id":"next","name":"do_nothing","arguments":"{}"}`); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"repeat", "next"} {
+		if !strings.Contains(read("conversation.item.create"), id) {
+			t.Fatalf("missing reply for %s", id)
+		}
 	}
 	app.Close()
 	if len(mixer.snapshotSinks()) != 0 {
