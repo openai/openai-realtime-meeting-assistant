@@ -12,11 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v4"
 )
 
 func TestBoardOperations(t *testing.T) {
 	app := newKanbanBoardApp()
+	initial := app.snapshotState().Cards
 	apply := func(name, args string) {
 		t.Helper()
 		result, changed, err := app.applyToolCall(kanbanRealtimeOutputItem{Name: name, Arguments: args})
@@ -53,7 +55,7 @@ func TestBoardOperations(t *testing.T) {
 		t.Fatal("invalid operation mutated the board")
 	}
 	apply("delete_ticket", `{"card_id":"kanban-card-001"}`)
-	if !reflect.DeepEqual(app.snapshotState().Cards, initialKanbanBoardCards) {
+	if !reflect.DeepEqual(app.snapshotState().Cards, initial) {
 		t.Fatal("deleting the new ticket did not restore the board")
 	}
 }
@@ -74,6 +76,9 @@ func TestUnchangedBoardCommands(t *testing.T) {
 		if err != nil || result["ok"] != true || result[tc.field] != false || changed {
 			t.Errorf("%s %s: result=%v, changed=%v, err=%v", tc.name, tc.args, result, changed, err)
 		}
+		if tc.name == "add_tags" && !reflect.DeepEqual(result["tags"], []string{}) {
+			t.Errorf("expected an empty list of added tags, got %v", result["tags"])
+		}
 		if !reflect.DeepEqual(before, app.snapshotState()) {
 			t.Errorf("%s %s changed the board or timestamp", tc.name, tc.args)
 		}
@@ -90,6 +95,26 @@ func TestAddTagsReportsOnlyNewTags(t *testing.T) {
 	got := app.snapshotState()
 	if got.UpdatedAt == "" || !slices.Equal(got.Cards[0].Tags, []string{"go", "api", "ui"}) {
 		t.Fatalf("unexpected board %+v", got)
+	}
+}
+
+func TestAddTagsWithCustomInitialCards(t *testing.T) {
+	original := initialKanbanBoardCards
+	defer func() { initialKanbanBoardCards = original }()
+	initialKanbanBoardCards = []kanbanCard{
+		{ID: "a", Status: kanbanStatusBacklog, Tags: []string{"go", " go ", " "}},
+	}
+	app := newKanbanBoardApp()
+	if tags := app.snapshotState().Cards[0].Tags; !slices.Equal(tags, []string{"go"}) {
+		t.Errorf("unexpected initial tags %q", tags)
+	}
+	call := kanbanRealtimeOutputItem{Name: "add_tags", Arguments: `{"card_id":"a","tags":["go","api"]}`}
+	result, changed, err := app.applyToolCall(call)
+	if err != nil || !changed || result["tags_added"] != true || !reflect.DeepEqual(result["tags"], []string{"api"}) {
+		t.Fatalf("unexpected result %v, changed=%v, err=%v", result, changed, err)
+	}
+	if tags := app.snapshotState().Cards[0].Tags; !slices.Equal(tags, []string{"go", "api"}) {
+		t.Fatalf("unexpected tags %q", tags)
 	}
 }
 
@@ -174,6 +199,62 @@ func TestRealtimeCallRedactsResponse(t *testing.T) {
 	_, err := app.createRealtimeCall(t.Context(), "fake", defaultRealtimeModel, "offer")
 	if err == nil || strings.Contains(err.Error(), "confidential") || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("expected status without response body, got %v", err)
+	}
+}
+
+// Join as a room participant and check each board broadcast in order.
+func watchBoard(t *testing.T, app *kanbanBoardApp) func() {
+	t.Helper()
+	previous := kanbanApp
+	kanbanApp = app
+	t.Cleanup(func() { kanbanApp = previous })
+	done := make(chan struct{})
+	room := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		websocketHandler(w, r)
+	}))
+	t.Cleanup(room.Close)
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(room.URL, "http")+"/websocket", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = conn.Close()
+		<-done
+	})
+
+	return func() {
+		t.Helper()
+		if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			var msg websocketMessage
+			if err := conn.ReadJSON(&msg); err != nil {
+				t.Fatal(err)
+			}
+			if msg.Event != "kanban" {
+				continue
+			}
+			var event struct {
+				Event string          `json:"event"`
+				Data  json.RawMessage `json:"data"`
+			}
+			if err := json.Unmarshal([]byte(msg.Data), &event); err != nil {
+				t.Fatal(err)
+			}
+			if event.Event != "board" {
+				continue
+			}
+			var got kanbanBoardState
+			if err := json.Unmarshal(event.Data, &got); err != nil {
+				t.Fatal(err)
+			}
+			if want := app.snapshotState(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("unexpected board broadcast %+v, want %+v", got, want)
+			}
+			return
+		}
 	}
 }
 
@@ -333,8 +414,8 @@ func TestRealtimeSession(t *testing.T) {
 
 	// Keep one participant connected across expiry. The expired peer must
 	// not process queued calls or receive the replacement's audio.
-	leave := app.participantJoined()
-	defer leave()
+	checkBoard := watchBoard(t, app)
+	checkBoard()
 	before := app.snapshotState()
 	if err := channel.SendText(`{"type":"error","error":{"code":"session_expired"}}`); err != nil {
 		t.Fatal(err)
@@ -359,18 +440,33 @@ func TestRealtimeSession(t *testing.T) {
 	if len(got) != len(before.Cards) || got[len(got)-1].Status != kanbanStatusDone {
 		t.Fatal("new session could not move the existing card")
 	}
-	// A new call ID needs a reply, but repeating the move needs no session update.
-	if err := replacement.SendText(strings.Replace(move, "call1", "repeat", 1)); err != nil {
-		t.Fatal(err)
-	}
-	if err := replacement.SendText(`{"type":"response.function_call_arguments.done","call_id":"next","name":"do_nothing","arguments":"{}"}`); err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"repeat", "next"} {
-		if !strings.Contains(read("conversation.item.create"), id) {
-			t.Fatalf("missing reply for %s", id)
+	checkBoard()
+	// Both repeats need replies. The next real change must be the first
+	// update on both the Realtime channel and the participant's WebSocket.
+	for _, msg := range []string{
+		strings.Replace(move, "call1", "repeat", 1),
+		mustMarshalJSON(kanbanRealtimeEvent{
+			Type: "response.function_call_arguments.done", CallID: "repeat-tags", Name: "add_tags",
+			Arguments: mustMarshalJSON(map[string]any{"card_id": card.ID, "tags": card.Tags}),
+		}),
+		`{"type":"response.function_call_arguments.done","call_id":"next","name":"add_tags","arguments":"{\"card_id\":\"kanban-card-001\",\"tags\":[\"api\"]}"}`,
+	} {
+		if err := replacement.SendText(msg); err != nil {
+			t.Fatal(err)
 		}
 	}
+	for _, id := range []string{"repeat", "repeat-tags", "next"} {
+		raw := read("conversation.item.create")
+		var reply kanbanRealtimeEvent
+		if json.Unmarshal([]byte(raw), &reply) != nil || reply.Item == nil || reply.Item.CallID != id {
+			t.Fatalf("expected reply for %s, got %s", id, raw)
+		}
+	}
+	read("session.update")
+	if tags := app.snapshotState().Cards[len(got)-1].Tags; !slices.Equal(tags, []string{"api"}) {
+		t.Fatalf("unexpected tags after the real change %q", tags)
+	}
+	checkBoard()
 	app.Close()
 	if len(mixer.snapshotSinks()) != 0 {
 		t.Fatal("closed peer is still receiving audio")
