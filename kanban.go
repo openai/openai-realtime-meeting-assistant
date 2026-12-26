@@ -452,12 +452,13 @@ func (app *kanbanBoardApp) createRealtimeCall(ctx context.Context, apiKey string
 	}
 	defer func() { _ = response.Body.Close() }()
 
+	// A truncated error body must not turn a permanent status into a retry.
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return "", realtimeHTTPError(response.StatusCode)
+	}
 	answerSDP, err := io.ReadAll(response.Body)
 	if err != nil {
 		return "", fmt.Errorf("read Realtime answer: %w", err)
-	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return "", realtimeHTTPError(response.StatusCode)
 	}
 
 	return string(answerSDP), nil
