@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -139,6 +140,32 @@ func TestRealtimeCallRedactsResponse(t *testing.T) {
 	_, err := app.createRealtimeCall(t.Context(), "fake", defaultRealtimeModel, "offer")
 	if err == nil || strings.Contains(err.Error(), "confidential") || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("expected status without response body, got %v", err)
+	}
+}
+
+func TestRealtimeCallTruncatedBody(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusOK} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", "100")
+				w.WriteHeader(code)
+				_, _ = io.WriteString(w, "partial")
+			}))
+			defer server.Close()
+			app := newKanbanBoardApp()
+			app.callsURL = server.URL
+			_, err := app.createRealtimeCall(t.Context(), "fake", defaultRealtimeModel, "offer")
+			if code == http.StatusOK {
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("expected a truncated SDP error, got %v", err)
+				}
+				return
+			}
+			var status realtimeHTTPError
+			if !errors.As(err, &status) || int(status) != code || status.permanent() != (code == http.StatusUnauthorized) {
+				t.Fatalf("lost retry classification for HTTP %d: %v", code, err)
+			}
+		})
 	}
 }
 
