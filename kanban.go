@@ -141,8 +141,14 @@ var initialKanbanBoardCards = []kanbanCard{
 }
 
 func newKanbanBoardApp() *kanbanBoardApp {
+	// Like createTicket, keep tags unique even on customized starting cards.
+	cards := make([]kanbanCard, len(initialKanbanBoardCards))
+	for i, card := range initialKanbanBoardCards {
+		card.Tags = uniqueStrings(card.Tags)
+		cards[i] = card
+	}
 	return &kanbanBoardApp{
-		cards:            cloneKanbanCards(initialKanbanBoardCards),
+		cards:            cards,
 		callsURL:         realtimeCallsURL,
 		nextCreatedIndex: 1,
 		updatedAt:        time.Now().UTC(),
