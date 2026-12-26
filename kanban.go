@@ -867,15 +867,18 @@ func (app *kanbanBoardApp) moveTicket(args map[string]any) (map[string]any, bool
 	if !ok {
 		return nil, false, fmt.Errorf("unknown card_id: %s", cardID)
 	}
-	card.Status = status
-	app.touchLocked()
+	changed := card.Status != status
+	if changed {
+		card.Status = status
+		app.touchLocked()
+	}
 
 	return map[string]any{
 		"ok":      true,
-		"moved":   true,
+		"moved":   changed,
 		"card_id": cardID,
 		"status":  status,
-	}, true, nil
+	}, changed, nil
 }
 
 func (app *kanbanBoardApp) addTags(args map[string]any) (map[string]any, bool, error) {
@@ -884,7 +887,7 @@ func (app *kanbanBoardApp) addTags(args map[string]any) (map[string]any, bool, e
 		return nil, false, fmt.Errorf("card_id is required")
 	}
 
-	tags := uniqueStrings(asStringSlice(args["tags"]))
+	tags := asStringSlice(args["tags"])
 
 	app.mu.Lock()
 	defer app.mu.Unlock()
@@ -893,15 +896,22 @@ func (app *kanbanBoardApp) addTags(args map[string]any) (map[string]any, bool, e
 	if !ok {
 		return nil, false, fmt.Errorf("unknown card_id: %s", cardID)
 	}
-	card.Tags = uniqueStrings(append(card.Tags, tags...))
-	app.touchLocked()
+	// uniqueStrings keeps the existing tags first, in their original order.
+	merged := uniqueStrings(append(card.Tags, tags...))
+	changed := len(merged) > len(card.Tags)
+	added := []string{}
+	if changed {
+		added = append(added, merged[len(card.Tags):]...)
+		card.Tags = merged
+		app.touchLocked()
+	}
 
 	return map[string]any{
 		"ok":         true,
-		"tags_added": true,
+		"tags_added": changed,
 		"card_id":    cardID,
-		"tags":       append([]string(nil), tags...),
-	}, true, nil
+		"tags":       added,
+	}, changed, nil
 }
 
 func (app *kanbanBoardApp) updateTicket(args map[string]any) (map[string]any, bool, error) {
